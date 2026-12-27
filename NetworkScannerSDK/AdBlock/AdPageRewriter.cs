@@ -29,6 +29,12 @@ public static class AdPageRewriter
     public const string GenericCssHost = "cosmetic.malward.invalid";
     public const string GenericCssUrl = "https://" + GenericCssHost + "/generic.css";
 
+    public static string? SiteOf(string target)
+    {
+        int at = target.IndexOf("?site=", StringComparison.Ordinal);
+        return at < 0 ? null : Uri.UnescapeDataString(target[(at + 6)..]);
+    }
+
     public const int MaxBodyBytes = 8 * 1024 * 1024;
 
     private static readonly string[] CspDirectivesToDrop =
@@ -102,7 +108,7 @@ public static class AdPageRewriter
         }
 
         var flags = store.GetHideFlags(host);
-        bool noCosmetic = flags.Contains('e');
+        bool noCosmetic = flags.IndexOfAny(new[] { 'd', 'e' }) >= 0;
 
         if (options.Scriptlets)
         {
@@ -120,8 +126,7 @@ public static class AdPageRewriter
                     var api = AdPrivacy.ApiBlockScript(options.Privacy.BlockPush,
                                                        options.Privacy.BlockGeolocation);
                     if (api.Length > 0)
-                        inject = inject.Replace("<script id=\"adblocker-scriptlet\">",
-                                                "<script id=\"adblocker-scriptlet\">" + api);
+                        inject = AdScriptlet.OpenTag + api + inject[AdScriptlet.OpenTag.Length..];
                 }
 
                 int top = HeadInsertPos(result.Html);
@@ -136,12 +141,11 @@ public static class AdPageRewriter
 
         if (options.Cosmetic && !noCosmetic)
         {
-            var (generic, specific) = store.GetHidingCssSplit(host);
-            if (!options.CosmeticGeneric || flags.Contains('g')) generic = "";
-            if (flags.Contains('s')) specific = "";
+            var (generic, specific) = store.GetHidingCss(host);
 
-            var link = generic.Length > 0
-                ? "<link rel=\"stylesheet\" href=\"" + GenericCssUrl + "\">"
+            var link = generic && options.CosmeticGeneric
+                ? "<link rel=\"stylesheet\" href=\"" + GenericCssUrl
+                  + (store.HasOwnGenericCss(host) ? "?site=" + Uri.EscapeDataString(host) : "") + "\">"
                 : "";
             var style = specific.Length > 0
                 ? "<style id=\"malward-cosmetic\">" + specific + "</style>"

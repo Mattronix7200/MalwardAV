@@ -2,10 +2,8 @@ namespace Malward.NetworkScanner.AdBlock;
 
 public static class AdCollapse
 {
-    public const string ElementId = "malward-collapse";
-
     public static string Script(int maxSelectors = 400) =>
-        "<script id=\"" + ElementId + "\">(function(){"
+        AdScriptlet.OpenTag + "(function(){"
         + "if(window.__mwCol)return;window.__mwCol=1;"
         + "var MAXUP=3,MAXSEL=" + maxSelectors + ",runs=0,MAXRUNS=12;"
         + "var SKIP={BODY:1,HTML:1,MAIN:1,HEADER:1,NAV:1,FOOTER:1,ARTICLE:1,SECTION:1,"

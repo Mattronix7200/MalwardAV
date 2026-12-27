@@ -8,6 +8,86 @@ public static class AdScriptlet
     private const string Library ="""
 (function(){
   if(window.__abScr) return; window.__abScr=1; var W=window;
+  var ME=document.currentScript, SOURCE='__MW_SOURCE__', NOVALUE={}, on=EventTarget.prototype.addEventListener;
+  function noop(){}
+  function runAt(when,fn){
+    var steps={loading:1,asap:1,interactive:2,end:2,'2':2,complete:3,idle:3,'3':3}, want=steps[String(when||'')]||1;
+    function now(){ return steps[document.readyState]||1; }
+    if(now()>=want){ fn(); return; }
+    var done=false;
+    on.call(document,'readystatechange',function(){ if(done||now()<want) return; done=true; fn(); },true);
+  }
+  function named(args,key,from){
+    for(var i=from||0;i<args.length-1;i++) if(String(args[i]).toLowerCase()===key.toLowerCase()) return args[i+1];
+    return undefined;
+  }
+  function needleOf(s){
+    var raw=String(s==null?'':s), not=raw.length>1&&raw.charAt(0)==='!';
+    if(not) raw=raw.slice(1);
+    var any=raw===''||raw==='*', re=toRe(raw);
+    return { any:any&&!not, test:function(v){ return (any||re.test(String(v)))!==not; } };
+  }
+  function delayOf(s){
+    var raw=String(s==null?'':s).trim(), not=raw.charAt(0)==='!';
+    if(not) raw=raw.slice(1);
+    var m=/^(\d*)-(\d*)$/.exec(raw), lo=parseInt(raw,10), hi=lo;
+    if(m){ lo=m[1]===''?-Infinity:+m[1]; hi=m[2]===''?Infinity:+m[2]; }
+    if(isNaN(lo)||isNaN(hi)) return { any:true, test:function(){ return true; } };
+    return { any:false, test:function(v){ var n=Number(v); if(!isFinite(n)) n=0; return (n>=lo&&n<=hi)!==not; } };
+  }
+  function textOf(f){ try{ return typeof f==='function'?Function.prototype.toString.call(f):String(f); }catch(e){ return ''; } }
+  function eachOwner(chain,fn){
+    var parts=String(chain).split('.');
+    (function ins(owner,i){
+      if(owner==null) return;
+      if(i===parts.length-1){ try{ fn(owner,parts[i]); }catch(e){} return; }
+      var cur; try{ cur=owner[parts[i]]; }catch(e){ return; }
+      if(cur&&(typeof cur==='object'||typeof cur==='function')){ ins(cur,i+1); return; }
+      var rec=chainRec(owner,parts[i]); if(rec.broken) return;
+      rec.kids.push(function(o){ ins(o,i+1); });
+    })(W,0);
+  }
+  function accessorOf(owner,p){
+    for(var o=owner;o;o=Object.getPrototypeOf(o)){
+      var d=Object.getOwnPropertyDescriptor(o,p);
+      if(d) return d.get?d:null;
+    }
+    return null;
+  }
+  function guardProperty(owner,p,check,onWrite){
+    var native=accessorOf(owner,p), value=native?undefined:owner[p];
+    Object.defineProperty(owner,p,{configurable:true,
+      get:function(){ check(p); return native?native.get.call(this===undefined?owner:this):value; },
+      set:function(v){ if(onWrite) check(p); if(native){ if(native.set) native.set.call(this===undefined?owner:this,v); } else value=v; }});
+  }
+  function hook(path,fn){
+    eachOwner(path,function(o,p){
+      var native=o[p]; if(typeof native!=='function') return;
+      function run(t,th,a,target){
+        var call={ self:th, args:a }, out;
+        try{ out=fn(call); }catch(e){ out=undefined; }
+        if(out&&out.error) throw out.error;
+        if(out) return out.result;
+        return target?Reflect.construct(t,call.args,target):Reflect.apply(t,rcv(call.self),call.args);
+      }
+      o[p]=new Proxy(native,{ apply:function(t,th,a){ return run(t,th,a); },
+                              construct:function(t,a,target){ return run(t,undefined,a,target); } });
+    });
+  }
+  function stackText(){
+    var page=location.href.split('#')[0], out=[], lines=String(new Error().stack||'').split(/[\n\r]+/);
+    for(var i=0;i<lines.length;i++){
+      var line=lines[i].trim(); if(line.indexOf(SOURCE)>=0) continue;
+      var m=/(.*?@)?(\S+)(:\d+):\d+\)?$/.exec(line); if(!m) continue;
+      var url=m[2]; if(url.charAt(0)==='(') url=url.slice(1);
+      if(url===page) url='inlineScript'; else if(url.indexOf('<anonymous>')===0) url='injectedScript';
+      var fn=m[1]!==undefined?m[1].slice(0,-1):line.slice(0,m.index).trim();
+      if(fn.indexOf('at')===0) fn=fn.slice(2).trim();
+      out.push(' '+(fn+' '+url+m[3]+':1').trim());
+    }
+    return 'stackDepth:'+out.length+'\t'+out.join('\t');
+  }
+  function stackMatch(s){ var n=needleOf(s); return n.any?null:function(){ return n.test(stackText()); }; }
   W.__abStyle = W.__abStyle || (function(){
     function rnd(){
       var a=parseInt('a000000000',36), b=parseInt('zzzzzzzzzz',36);
@@ -136,24 +216,48 @@ public static class AdScriptlet
       try{ fn(null); }catch(e){}
     };
   })();
-  function pv(v){ if(v==='true')return true; if(v==='false')return false; if(v==='null')return null;
-    if(v==='undefined')return undefined; if(v==='noopFunc'||v==='')return function(){};
-    if(v==='trueFunc')return function(){return true;}; if(v==='falseFunc')return function(){return false;};
-    if(v==='emptyArr')return []; if(v==='emptyObj')return {}; if(/^-?\d+(\.\d+)?$/.test(v))return Number(v); return v; }
+  function pv(v){
+    var s=String(v);
+    switch(s){
+      case 'true': return true; case 'false': return false; case 'null': return null; case 'undefined': return undefined;
+      case '': case "''": case '""': case 'emptyStr': return '';
+      case 'emptyArr': case '[]': return []; case 'emptyObj': case '{}': return {};
+      case 'noopFunc': return function(){}; case 'trueFunc': return function(){ return true; }; case 'falseFunc': return function(){ return false; };
+      case 'noopCallbackFunc': return function(){ return function(){}; };
+      case 'throwFunc': return function(){ throw ''; };
+      case 'noopPromiseResolve': return function(){ return Promise.resolve(new Response('')); };
+      case 'noopPromiseReject': return function(){ return Promise.reject(); };
+    }
+    if(/^-?\d+(\.\d+)?$/.test(s)) return Number(s);
+    if(s.slice(0,5)==='json:'){ try{ return JSON.parse(s.slice(5)); }catch(e){ return NOVALUE; } }
+    if(/^[{["]/.test(s)){
+      var o; try{ o=JSON.parse(s); }catch(e){ return s.charAt(0)==='"'?s:NOVALUE; }
+      return (o&&typeof o==='object'&&!Array.isArray(o)&&'value' in o&&Object.keys(o).length===1)?o.value:o;
+    }
+    return s; }
+  function wrapped(v,as){
+    var kind=String(as||'').replace(/^as(?=[A-Z])/,'').toLowerCase();
+    if(kind==='function') return function(){ return v; };
+    if(kind==='callback') return function(){ return function(){ return v; }; };
+    if(kind==='resolved') return Promise.resolve(v);
+    if(kind==='rejected') return Promise.reject(v);
+    return v;
+  }
+  function otherKind(a,b){ return a!=null&&b!=null&&typeof a!==typeof b; }
   var CHAINS = new WeakMap();
   function chainRec(owner,p){
     var m = CHAINS.get(owner); if(!m){ m = new Map(); CHAINS.set(owner,m); }
     var rec = m.get(p);
     if(rec) return rec;
-    rec = { has:false, val:undefined, kids:[], leaf:false, leafVal:undefined };
+    rec = { has:false, val:undefined, kids:[], leaf:false, leafVal:undefined, force:false };
     try{ var d = Object.getOwnPropertyDescriptor(owner,p);
          if(d && 'value' in d){ rec.has = true; rec.val = d.value; } }catch(e){}
     try{
       Object.defineProperty(owner,p,{ configurable:true,
         get:function(){ return rec.leaf ? rec.leafVal : rec.val; },
         set:function(nv){
-          if(rec.leaf) return;
           rec.has = true; rec.val = nv;
+          if(rec.leaf){ if(rec.force || !otherKind(nv,rec.leafVal)) return; rec.leaf = false; }
           if(nv && (typeof nv==='object' || typeof nv==='function'))
             for(var i=0;i<rec.kids.length;i++){ try{ rec.kids[i](nv); }catch(e){} }
         }});
@@ -161,41 +265,41 @@ public static class AdScriptlet
     m.set(p,rec);
     return rec;
   }
-  function setConstant(chain,val){ var v=pv(val); var parts=String(chain).split('.');
-    function ins(owner,i){
-      if(owner==null) return;
-      var p = parts[i];
-      if(i===parts.length-1){
-        var rec = chainRec(owner,p);
-        if(rec.broken){ try{owner[p]=v;}catch(e){} return; }
-        rec.leaf = true; rec.leafVal = v; return;
-      }
-      var cur; try{ cur = owner[p]; }catch(e){ cur = null; }
-      if(cur && (typeof cur==='object' || typeof cur==='function')){ ins(cur,i+1); return; }
-      var rec2 = chainRec(owner,p);
-      if(rec2.broken) return;
-      rec2.kids.push(function(o){ ins(o,i+1); });
-    }
-    ins(W,0); }
-  function aopr(chain){ var parts=String(chain).split('.');
-    function ins(owner,i){ if(owner==null)return; var p=parts[i];
-      if(i===parts.length-1){ try{Object.defineProperty(owner,p,{configurable:false,get:function(){throw new ReferenceError(p);}});}catch(e){} return; }
-      var o; try{o=owner[p];}catch(e){return;} if(o)ins(o,i+1); }
-    ins(W,0); }
-  function removeAttr(attrs,sel){ var a=String(attrs).split('|');
+  function setConstantOf(args,force){
+    var raw=args[1]===undefined?'':args[1], v=pv(raw), third=args[2];
+    if(v===NOVALUE||(third&&!/^(as|runAt)$/.test(third))) return;
+    v=wrapped(v,named(args,'as',2)||args[3]);
+    runAt(named(args,'runAt',2),function(){
+      eachOwner(args[0],function(owner,p){
+        var cur; try{ cur=owner[p]; }catch(e){}
+        if(!force&&otherKind(cur,v)) return;
+        var rec=chainRec(owner,p);
+        if(rec.broken){ try{ owner[p]=v; }catch(e){} return; }
+        rec.leaf=true; rec.leafVal=v; rec.force=force;
+      });
+    });
+  }
+  function setConstant(){ setConstantOf(arguments,false); }
+  function trustedSet(){ setConstantOf(arguments,true); }
+  function aopr(chain){
+    eachOwner(chain,function(o,p){
+      Object.defineProperty(o,p,{configurable:false,get:function(){ throw new ReferenceError(p); },set:noop});
+    });
+  }
+  function removeAttr(attrs,sel,when){ var a=String(attrs).split(/\s*\|\s*/);
     function run(){ try{ var els=document.querySelectorAll(sel||'['+a.join('],[')+']');
-      for(var i=0;i<els.length;i++)for(var j=0;j<a.length;j++)els[i].removeAttribute(a[j]); }catch(e){} }
-    W.__abObs(run); }
-  function removeClass(classes,sel){ var a=String(classes).split('|');
+      for(var i=0;i<els.length;i++)for(var j=0;j<a.length;j++)if(els[i].hasAttribute(a[j]))els[i].removeAttribute(a[j]); }catch(e){} }
+    runAt(/\bcomplete\b/.test(String(when||''))?'complete':'',function(){ W.__abObs(run); }); }
+  function removeClass(classes,sel,when){ var a=String(classes).split(/\s*\|\s*/);
     function run(){ try{ var els=document.querySelectorAll(sel||a.map(function(c){return '.'+c;}).join(','));
       for(var i=0;i<els.length;i++)for(var j=0;j<a.length;j++)
         if(els[i].classList.contains(a[j])) els[i].classList.remove(a[j]); }catch(e){} }
-    W.__abObs(run); }
+    runAt(/\bcomplete\b/.test(String(when||''))?'complete':'',function(){ W.__abObs(run); }); }
   function hasPath(o,path,i){ if(o==null)return false; if(i>=path.length)return true;
     var k=path[i];
-    if(k==='[]'||k==='*'){ if(Array.isArray(o)){ for(var a=0;a<o.length;a++) if(hasPath(o[a],path,i+1))return true; return false; }
-      for(var kk in o) if(hasPath(o[kk],path,i+1))return true; return false; }
-    if(!(typeof o==='object'))return false; if(!(k in o))return false; return hasPath(o[k],path,i+1); }
+    if(/^(\[-?\]|\{-?\}|\*)$/.test(k)){ if(typeof o!=='object')return false; if(k.charAt(0)==='['&&!Array.isArray(o))return false;
+      for(var kk in o) if(i===path.length-1||hasPath(o[kk],path,i+1))return true; return false; }
+    if(!(typeof o==='object'))return false; if(!(k in o))return false; return i===path.length-1||hasPath(o[k],path,i+1); }
   function prunePath(o,path,i){ if(o==null||typeof o!=='object')return;
     var k=path[i];
     if(i===path.length-1){
@@ -204,39 +308,71 @@ public static class AdScriptlet
       else if(k in o) delete o[k];
       return; }
     if(k==='[-]'){ if(Array.isArray(o)){ for(var a=o.length-1;a>=0;a--){ if(hasPath(o[a],path,i+1))o.splice(a,1); } } return; }
-    if(k==='[]'||k==='*'){ if(Array.isArray(o)){ for(var b=0;b<o.length;b++)prunePath(o[b],path,i+1); }
+    if(k==='{-}'){ for(var gone in o){ if(hasPath(o[gone],path,i+1))delete o[gone]; } return; }
+    if(k==='[]'||k==='*'||k==='{}'){ if(Array.isArray(o)){ for(var b=0;b<o.length;b++)prunePath(o[b],path,i+1); }
       else { for(var key in o)prunePath(o[key],path,i+1); } return; }
     prunePath(o[k],path,i+1); }
-  function makePruner(props){ var list=String(props).split(/\s+/).filter(Boolean);
-    return function(o){ for(var i=0;i<list.length;i++){ try{prunePath(o,list[i].split('.'),0);}catch(e){} } return o; }; }
-  function jsonPrune(props){ var prune=makePruner(props);
-    try{ JSON.parse=new Proxy(JSON.parse,{apply:function(t,th,a){ var r=Reflect.apply(t,th,a);
-      try{if(r&&typeof r==='object')prune(r);}catch(e){} return r; }}); }catch(e){}
+  function pathsOf(s){ return String(s==null?'':s).split(/\s+/).filter(Boolean).map(function(p){ return p.split('.'); }); }
+  function makePruner(props,needles){
+    var list=pathsOf(props), must=pathsOf(needles);
+    if(list.length&&list[0][0]==='$') list=[];
+    return function(o){
+      for(var n=0;n<must.length;n++) if(!hasPath(o,must[n],0)) return o;
+      for(var i=0;i<list.length;i++){ try{ prunePath(o,list[i],0); }catch(e){} }
+      return o; }; }
+  function jsonPrune(props,needles,third){
+    var prune=makePruner(props,needles), stack=stackMatch(named(arguments,'stackToMatch',2)||(arguments.length===3?third:''));
+    function clean(r){ try{ if(r&&typeof r==='object'&&(!stack||stack())) prune(r); }catch(e){} return r; }
+    try{ JSON.parse=new Proxy(JSON.parse,{apply:function(t,th,a){ return clean(Reflect.apply(t,th,a)); }}); }catch(e){}
     try{ Response.prototype.json=new Proxy(Response.prototype.json,{apply:function(t,th,a){
-      return Reflect.apply(t,th,a).then(function(r){ try{if(r&&typeof r==='object')prune(r);}catch(e){} return r; }); }}); }catch(e){} }
+      return Reflect.apply(t,th,a).then(clean); }}); }catch(e){} }
   function rcv(th){ return (th===undefined||th===null)?W:th; }
-  function urlMatcher(props){ if(!props)return function(){return true;};
-    var s=String(props); var m=/url:\s*(\S+)/.exec(s); if(m)s=m[1];
-    var re=toRe(s); return function(u){ try{return re.test(String(u));}catch(e){return false;} }; }
-  function nazwany(args, klucz, odIndeksu){
-    try{
-      for(var i=odIndeksu||0;i<args.length-1;i++)
-        if(String(args[i]).toLowerCase()===klucz.toLowerCase()) return args[i+1];
-    }catch(e){}
-    return undefined;
+  function requestRule(props){
+    var s=String(props==null?'':props).trim(), out=[];
+    if(s===''||s==='*') return { any:true, test:function(){ return true; } };
+    var parts=/^\/.*\/[imsu]*$/.test(s)&&!/\s\w+:/.test(s)?[s]:s.split(/\s+/);
+    for(var i=0;i<parts.length;i++){
+      var m=/^(url|method|mode|credentials|cache|redirect|referrer|referrerPolicy|integrity|keepalive|destination|body):([\s\S]*)$/.exec(parts[i]);
+      out.push([m?m[1]:'url',needleOf(m?m[2]:parts[i])]);
+    }
+    return { any:false, test:function(req){
+      for(var i=0;i<out.length;i++){
+        var v=req[out[i][0]]; if(v===undefined||v===null) v=out[i][0]==='method'?'GET':'';
+        if(!out[i][1].test(v)) return false;
+      }
+      return true; } };
+  }
+  function requestOf(a){
+    var first=a[0], req={}, src=[first&&typeof first==='object'&&!(first instanceof URL)?first:null,a[1]];
+    ['method','mode','credentials','cache','redirect','referrer','referrerPolicy','integrity','keepalive','destination','body'].forEach(function(k){
+      for(var i=0;i<src.length;i++){ try{ if(src[i]&&src[i][k]!==undefined&&typeof src[i][k]!=='object') req[k]=src[i][k]; }catch(e){} } });
+    try{ req.url=src[0]?String(first.url||''):String(first||''); }catch(e){ req.url=''; }
+    return req;
+  }
+  function urlMatcher(props){ var rule=requestRule(props); return function(u,method){ return rule.test({url:String(u),method:method}); }; }
+  function contentOf(kind){
+    var s=String(kind==null?'':kind), m=/^length:(\d+)(?:-(\d+))?$/.exec(s), size=s==='true'?10:0;
+    if(s==='emptyObj') return '{}'; if(s==='emptyArr') return '[]';
+    if(m){ size=+m[1]; if(m[2]) size+=Math.floor(Math.random()*Math.max(0,+m[2]-size)); }
+    if(size>0){ var out=''; size=Math.min(size,500000); while(out.length<size) out+=Math.random().toString(36).slice(2); return out.slice(0,size); }
+    return /^[{[]/.test(s)?s:'';
+  }
+  function bodyEditor(pattern,replacement,includes){
+    var re=pattern==='*'?/^[\s\S]*$/:toRe(pattern,true), put=replacement===undefined?'':String(replacement), need=needleOf(includes);
+    return function(s){ return need.test(s)?s.replace(re,put):s; };
   }
   function replFetch(pattern,replacement,props){
-    var re=toRe(pattern||'',true); var rep=(replacement===undefined?'':String(replacement)); var match=urlMatcher(props);
-    if(rep==='$1'){}
-    try{ if(typeof W.fetch!=='function')return;
-      W.fetch=new Proxy(W.fetch,{apply:function(F,thisArg,args){ var url='';
-        try{ url=(typeof args[0]==='string')?args[0]:(args[0]&&args[0].url)||''; }catch(e){}
+    if(!pattern||typeof W.fetch!=='function') return;
+    var edit=bodyEditor(pattern,replacement,named(arguments,'includes',3)), rule=requestRule(props);
+    try{
+      W.fetch=new Proxy(W.fetch,{apply:function(F,thisArg,args){
+        var hit=false; try{ hit=rule.test(requestOf(args)); }catch(e){}
         var p=Reflect.apply(F,rcv(thisArg),args);
-        if(!match(url)||!pattern) return p;
+        if(!hit) return p;
         return p.then(function(resp){
           try{ var clone=resp.clone();
             return clone.text().then(function(t){
-              var nt; try{ nt=t.replace(re,rep); }catch(e){ nt=t; }
+              var nt; try{ nt=edit(t); }catch(e){ nt=t; }
               if(nt===t) return resp;
               var init={status:resp.status,statusText:resp.statusText,headers:resp.headers};
               var nr=new Response(nt,init);
@@ -248,22 +384,22 @@ public static class AdScriptlet
       }});
     }catch(e){} }
   function replXhr(pattern,replacement,props){
-    var re=toRe(pattern||'',true); var rep=(replacement===undefined?'':String(replacement)); var match=urlMatcher(props);
+    if(!pattern) return;
+    var edit=bodyEditor(pattern,replacement,named(arguments,'includes',3)), match=urlMatcher(props);
     try{
       var P=XMLHttpRequest.prototype;
       var dText=Object.getOwnPropertyDescriptor(P,'responseText');
       var dResp=Object.getOwnPropertyDescriptor(P,'response');
       P.open=new Proxy(P.open,{apply:function(O,xhr,a){
-        var u=a[1];
         try{
-          if(pattern&&match(u||'')){
+          if(match(a[1]||'',a[0])){
             var wrap=function(desc,key){
               if(!desc||!desc.get)return null;
               return function(){ var v=desc.get.call(this);
                 if(typeof v!=='string')return v;
                 var c = this[key];
                 if(c && c.src===v) return c.out;
-                var out; try{ out = v.replace(re,rep); }catch(e){ return v; }
+                var out; try{ out = edit(v); }catch(e){ return v; }
                 try{ this[key] = {src:v,out:out}; }catch(e){}
                 return out; };
             };
@@ -273,9 +409,8 @@ public static class AdScriptlet
           }
         }catch(e){}
         return Reflect.apply(O,xhr,a); }}); }catch(e){} }
-  function jsonPruneFetch(props,a2,a3){
-    var wz=nazwany(arguments,'propsToMatch',1);
-    var prune=makePruner(props); var match=urlMatcher(wz!==undefined?wz:(a3||a2));
+  function jsonPruneFetch(props,needles,third){
+    var where=named(arguments,'propsToMatch',2), prune=makePruner(props,needles), match=urlMatcher(where!==undefined?where:third);
     try{ if(typeof W.fetch!=='function')return;
       W.fetch=new Proxy(W.fetch,{apply:function(F,thisArg,args){ var url='';
         try{ url=(typeof args[0]==='string')?args[0]:(args[0]&&args[0].url)||''; }catch(e){}
@@ -293,24 +428,39 @@ public static class AdScriptlet
           }catch(e){return resp;} });
       }});
     }catch(e){} }
-  function acs(chain,needle){ var parts=String(chain).split('.'); var re=needle?toRe(needle):null;
-    function shouldAbort(){ try{ var s=document.currentScript; if(!s)return false;
-      if(!re)return true; var txt=s.textContent||s.src||''; return re.test(txt); }catch(e){ return false; } }
-    function ins(owner,i){ if(owner==null)return; var p=parts[i];
-      if(i===parts.length-1){ try{ var orig=owner[p];
-        Object.defineProperty(owner,p,{configurable:true,
-          get:function(){ if(shouldAbort())throw new ReferenceError(p); return orig; },
-          set:function(v){ orig=v; }});
-      }catch(e){} return; }
-      var o; try{o=owner[p];}catch(e){return;} if(o)ins(o,i+1); }
-    ins(W,0); }
-  function nowoif(needle){ var re=needle?toRe(needle):/.?/;
+  function acs(chain,needle,context){
+    var text=needleOf(needle), from=needleOf(context);
+    function source(s){
+      var t=s.textContent||''; if(t.trim()) return t;
+      var m=/^data:([^,]*),([\s\S]+)$/.exec(s.src||''); if(!m) return '';
+      try{ return /;base64/i.test(m[1])?atob(m[2]):decodeURIComponent(m[2]); }catch(e){ return ''; }
+    }
+    function check(p){
+      var s=document.currentScript; if(!s||s===ME) return;
+      if(!from.any&&!from.test(s.src||'')) return;
+      if(!text.any&&!text.test(source(s))) return;
+      throw new ReferenceError(p);
+    }
+    eachOwner(chain,function(o,p){ guardProperty(o,p,check,true); });
+  }
+  function fakeWindow(seconds){
+    var w={ closed:false, opener:null, name:'', length:0, close:function(){ w.closed=true; }, focus:noop, blur:noop, postMessage:noop,
+            addEventListener:noop, removeEventListener:noop, moveTo:noop, resizeTo:noop, location:{ href:'about:blank', assign:noop, replace:noop, reload:noop } };
+    w.window=w.self=w.top=w.parent=w;
+    try{ w.document=document.implementation.createHTMLDocument(''); }catch(e){}
+    if(seconds>0) setTimeout(function(){ w.closed=true; },seconds*1000);
+    return w;
+  }
+  function nowoif(needle,delay){
+    var raw=String(needle==null?'':needle), wait=String(delay==null?'':delay);
+    if((raw==='0'||raw==='1')&&wait!==''&&isNaN(parseFloat(wait))){ raw=(raw==='0'?'!':'')+wait; wait=''; }
+    var n=needleOf(raw);
     try{ W.open=new Proxy(W.open,{apply:function(t,th,a){
-      try{ if(re.test(String(a[0])))return null; }catch(e){}
+      var hit=false; try{ hit=n.test(Array.prototype.join.call(a,' ')); }catch(e){}
+      if(hit) return wait===''?null:fakeWindow(parseFloat(wait)||0);
       return Reflect.apply(t,rcv(th),a); }}); }catch(e){} }
-  function jsonPruneXhr(props,a2,a3){
-    var wz=nazwany(arguments,'propsToMatch',1);
-    var prune = makePruner(props); var match = urlMatcher(wz!==undefined?wz:(a3||a2));
+  function jsonPruneXhr(props,needles,third){
+    var where=named(arguments,'propsToMatch',2), prune=makePruner(props,needles), match=urlMatcher(where!==undefined?where:third);
     try{
       var P = XMLHttpRequest.prototype;
       var dText = Object.getOwnPropertyDescriptor(P,'responseText');
@@ -350,73 +500,77 @@ public static class AdScriptlet
           }
         }catch(e){}
         return Reflect.apply(O,xhr,a); }}); }catch(e){} }
-  function adjustSetTimeout(needle,delay,boost){ var re=needle?toRe(needle):/.?/;
-    var d=parseInt(delay,10); var b=parseFloat(boost); if(isNaN(b)||b<=0)b=0.02;
-    try{ W.setTimeout=new Proxy(W.setTimeout,{apply:function(t0,th,a){
-      try{ var s=(typeof a[0]==='function')?a[0].toString():String(a[0]);
-        if((isNaN(d)||a[1]===d)&&re.test(s)) a[1]=a[1]*b; }catch(e){}
-      return Reflect.apply(t0,rcv(th),a); }}); }catch(e){} }
-  function toRe(s,zostawG){ if(!s)return /.?/;
+  function boostTimer(name,needle,delay,boost){
+    var n=needleOf(needle), every=String(delay)==='*', d=parseInt(delay,10), b=parseFloat(boost);
+    if(!isFinite(d)) d=1000;
+    b=isNaN(b)?0.05:Math.min(Math.max(b,0.001),50);
+    try{ W[name]=new Proxy(W[name],{apply:function(t,th,a){
+      try{ if((every||Number(a[1])===d)&&n.test(textOf(a[0]))) a[1]=a[1]*b; }catch(e){}
+      return Reflect.apply(t,rcv(th),a); }}); }catch(e){}
+  }
+  function adjustSetTimeout(needle,delay,boost){ boostTimer('setTimeout',needle,delay,boost); }
+  function toRe(s,all){ if(!s)return /.?/;
     if(s.length>1&&s.charAt(0)==='/'){ var k=s.lastIndexOf('/');
-      if(k>0){ var tresc=s.slice(1,k), fl=s.slice(k+1);
+      if(k>0){ var body=s.slice(1,k), fl=s.slice(k+1);
         if(/^[gimsuy]*$/.test(fl)){
-          try{ return new RegExp(tresc, zostawG?fl.replace(/[^gimsu]/g,''):fl.replace(/[^imsu]/g,'')); }catch(e){} } } }
-    try{return new RegExp(s.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'));}catch(e){return /.?/;} }
-  function aopw(chain){ var parts=String(chain).split('.');
-    function ins(owner,i){ if(owner==null)return; var p=parts[i];
-      if(i===parts.length-1){ try{Object.defineProperty(owner,p,{configurable:false,get:function(){return undefined;},set:function(){throw new ReferenceError(p);}});}catch(e){} return; }
-      var o; try{o=owner[p];}catch(e){return;} if(o)ins(o,i+1); }
-    ins(W,0); }
-  function delPasuje(d,neg,raw){ if(isNaN(d))return true; var v=Number(raw); if(!isFinite(v))v=0; return neg?(v!==d):(v===d); }
-  function delSpec(delay){ var s=String(delay==null?'':delay).trim(); var neg=false;
-    if(s.charAt(0)==='!'){ neg=true; s=s.slice(1); } return {d:parseInt(s,10),neg:neg}; }
-  function nostif(needle,delay){ var re=toRe(needle); var q=delSpec(delay);
-    try{ W.setTimeout=new Proxy(W.setTimeout,{apply:function(t,th,a){
-      try{ var s=(typeof a[0]==='function')?a[0].toString():String(a[0]);
-           if(re.test(s)&&delPasuje(q.d,q.neg,a[1]))return 0; }catch(e){}
-      return Reflect.apply(t,rcv(th),a); }}); }catch(e){} }
-  function nosiif(needle,delay){ var re=toRe(needle); var q=delSpec(delay);
-    try{ W.setInterval=new Proxy(W.setInterval,{apply:function(t,th,a){
-      try{ var s=(typeof a[0]==='function')?a[0].toString():String(a[0]);
-           if(re.test(s)&&delPasuje(q.d,q.neg,a[1]))return 0; }catch(e){}
-      return Reflect.apply(t,rcv(th),a); }}); }catch(e){} }
-  function removeCookie(needle){ try{ var re=toRe(needle); var cs=document.cookie.split(';');
-    for(var i=0;i<cs.length;i++){ var n=cs[i].split('=')[0].trim(); if(!needle||re.test(n)){ var ps=location.hostname.split('.');
-      document.cookie=n+'=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/';
-      for(var k=0;k<ps.length-1;k++){ var d='.'+ps.slice(k).join('.'); document.cookie=n+'=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/; domain='+d; } } } }catch(e){} }
+          try{ return new RegExp(body, all?fl.replace(/[^gimsu]/g,''):fl.replace(/[^imsu]/g,'')); }catch(e){} } } }
+    return new RegExp(s.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')); }
+  function aopw(chain){
+    eachOwner(chain,function(o,p){
+      var value=o[p];
+      Object.defineProperty(o,p,{configurable:false,get:function(){ return value; },set:function(){ throw new ReferenceError(p); }});
+    });
+  }
+  function blockTimer(name,needle,delay){
+    var n=needleOf(needle), d=delayOf(delay);
+    if(n.any&&d.any) return;
+    try{ W[name]=new Proxy(W[name],{apply:function(t,th,a){
+      try{ if(n.test(textOf(a[0]))&&d.test(a[1])) a[0]=function(){}; }catch(e){}
+      return Reflect.apply(t,rcv(th),a); }}); }catch(e){}
+  }
+  function nostif(needle,delay){ blockTimer('setTimeout',needle,delay); }
+  function nosiif(needle,delay){ blockTimer('setInterval',needle,delay); }
+  function norafif(needle){ blockTimer('requestAnimationFrame',needle,''); }
+  function removeCookie(needle){
+    var re=toRe(needle), past='=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/';
+    function sweep(){ try{
+      var cs=document.cookie.split(';'), ps=location.hostname.split('.');
+      for(var i=0;i<cs.length;i++){
+        var n=cs[i].split('=')[0].trim(); if(!n||(needle&&!re.test(n))) continue;
+        document.cookie=n+past;
+        for(var k=0;k<ps.length-1;k++) document.cookie=n+past+'; domain=.'+ps.slice(k).join('.');
+      } }catch(e){} }
+    var last=0, times=String(named(arguments,'when',1)||'').split(/\s+/).filter(Boolean);
+    sweep();
+    try{ on.call(W,'load',sweep); on.call(W,'beforeunload',sweep); }catch(e){}
+    times.forEach(function(t){ on.call(document,t,function(){ var now=Date.now(); if(now-last>100){ last=now; sweep(); } },{passive:true}); });
+  }
   var NOXHR = null;
-  function noXhrIf(props){
-    var m=/method:(\w+)/i.exec(String(props||''));
-    var pat=String(props||'').replace(/\s*method:\w+\s*/i,'').trim();
-    var rule={ match:urlMatcher(pat||props), method:m?m[1].toUpperCase():null };
+  function noXhrIf(props,kind){
+    var rule=requestRule(props); if(rule.any&&String(props||'')!=='*') return;
+    rule.kind=kind;
     if(NOXHR){ NOXHR.push(rule); return; }
     NOXHR=[rule];
+    var hits=new WeakMap();
+    function fixed(o,k,v){ try{ Object.defineProperty(o,k,{value:v,configurable:true}); }catch(e){} }
     try{
       XMLHttpRequest.prototype.open=new Proxy(XMLHttpRequest.prototype.open,{apply:function(t,th,a){
         try{
-          var url=String(a[1]||''), meth=String(a[0]||'').toUpperCase(), hit=false;
-          for(var i=0;i<NOXHR.length;i++){
-            var r=NOXHR[i];
-            if(r.match(url) && (!r.method || r.method===meth)){ hit=true; break; }
-          }
-          th.__abNoXhr=hit;
+          hits.delete(th);
+          var req={url:String(a[1]||''),method:String(a[0]||'')};
+          for(var i=0;i<NOXHR.length;i++) if(NOXHR[i].test(req)){ hits.set(th,{url:req.url,kind:NOXHR[i].kind}); break; }
         }catch(e){}
         return Reflect.apply(t,th,a); }});
       XMLHttpRequest.prototype.send=new Proxy(XMLHttpRequest.prototype.send,{apply:function(t,th,a){
-        if(!th.__abNoXhr) return Reflect.apply(t,th,a);
-        try{
-          Object.defineProperty(th,'readyState',{value:4,configurable:true});
-          Object.defineProperty(th,'status',{value:200,configurable:true});
-          Object.defineProperty(th,'responseText',{value:'',configurable:true});
-          Object.defineProperty(th,'response',{value:'',configurable:true});
-        }catch(e){}
-        setTimeout(function(){ try{
-          if(typeof th.onreadystatechange==='function') th.onreadystatechange();
-          th.dispatchEvent(new Event('readystatechange'));
-          if(typeof th.onload==='function') th.onload();
-          th.dispatchEvent(new Event('load'));
-          th.dispatchEvent(new Event('loadend'));
-        }catch(e){} },0);
+        var hit=hits.get(th); if(!hit) return Reflect.apply(t,th,a);
+        var body=contentOf(hit.kind), type=th.responseType, value=body;
+        if(type==='json'){ value={}; try{ value=JSON.parse(body||'{}'); }catch(e){} }
+        else if(type==='arraybuffer') value=new ArrayBuffer(0);
+        else if(type==='blob') value=new Blob([]);
+        else if(type==='document') value=new DOMParser().parseFromString('','text/html');
+        fixed(th,'readyState',4); fixed(th,'status',200); fixed(th,'statusText','OK'); fixed(th,'responseURL',hit.url);
+        fixed(th,'response',value); if(type===''||type==='text') fixed(th,'responseText',body);
+        setTimeout(function(){ ['readystatechange','load','loadend'].forEach(function(n){ try{ th.dispatchEvent(new Event(n)); }catch(e){} }); },1);
       }});
     }catch(e){}
   }
@@ -444,44 +598,51 @@ public static class AdScriptlet
     }catch(e){}
   }
   var NOFETCH=null;
-  function preventFetch(props,resp){
-    var rule={ match:urlMatcher(props), resp:String(resp||'') };
+  function preventFetch(props,kind,type){
+    var rule=requestRule(props); if(rule.any&&String(props||'')!=='*') return;
+    var how=String(type||''); if(/^\s*\{/.test(how)){ try{ how=JSON.parse(how).type||''; }catch(e){ how=''; } }
+    rule.kind=kind; rule.type=/^(opaque|cors|basic|default|error)$/.test(how)?how:'';
     if(NOFETCH){ NOFETCH.push(rule); return; }
     NOFETCH=[rule];
     try{
       if(typeof W.fetch!=='function') return;
       W.fetch=new Proxy(W.fetch,{apply:function(F,th,a){
-        var url='';
-        try{ url=(typeof a[0]==='string')?a[0]:(a[0]&&a[0].url)||''; }catch(e){}
+        var req; try{ req=requestOf(a); }catch(e){ return Reflect.apply(F,rcv(th),a); }
         for(var i=0;i<NOFETCH.length;i++){
           var r=NOFETCH[i];
-          if(!r.match(url)) continue;
-          var body = r.resp==='emptyObj' ? '{}' : (r.resp==='emptyArr' ? '[]' : r.resp);
-          try{
-            var ct = (body.charAt(0)==='{'||body.charAt(0)==='[') ? 'application/json' : 'text/plain';
-            var res=new Response(body,{status:200,statusText:'OK',headers:{'Content-Type':ct}});
-            try{ Object.defineProperty(res,'url',{value:url}); }catch(e){}
-            return Promise.resolve(res);
-          }catch(e){ return Promise.resolve(new Response('')); }
+          if(!r.test(req)) continue;
+          var body=contentOf(r.kind);
+          var res=new Response(body,{status:200,statusText:'OK',headers:{'Content-Type':/^[{[]/.test(body)?'application/json':'text/plain'}});
+          var set={ url:req.url }; if(r.type) set.type=r.type;
+          if(r.type==='opaque'){ set.url=''; set.status=0; set.ok=false; set.statusText=''; }
+          for(var k in set){ try{ Object.defineProperty(res,k,{value:set[k]}); }catch(e){} }
+          return Promise.resolve(res);
         }
         return Reflect.apply(F,rcv(th),a); }});
     }catch(e){}
   }
   var AELD=null;
   function aeld(type,needle){
-    var rule={ t: type?toRe(type):/.?/, h: needle?toRe(needle):/.?/ };
+    var rule={ t:needleOf(type), h:needleOf(needle), on:String(named(arguments,'elements',2)||'') };
+    if(rule.t.any&&rule.h.any&&!rule.on) return;
     if(AELD){ AELD.push(rule); return; }
     AELD=[rule];
+    function owns(target,where){
+      if(!where) return true;
+      if(where==='window') return target===W||target===undefined||target===null;
+      if(where==='document') return target===document;
+      try{ return !!(target&&target.matches&&target.matches(where)); }catch(e){ return false; }
+    }
     try{
       EventTarget.prototype.addEventListener=new Proxy(EventTarget.prototype.addEventListener,{
         apply:function(f,th,a){
           try{
-            var t=String(a[0]||'');
-            var h=(typeof a[1]==='function')?a[1].toString():String((a[1]&&a[1].handleEvent)||a[1]||'');
+            var t=String(a[0]||''), h=a[1];
+            h=textOf(h&&typeof h==='object'&&typeof h.handleEvent==='function'?h.handleEvent:h);
             for(var i=0;i<AELD.length;i++)
-              if(AELD[i].t.test(t) && AELD[i].h.test(h)) return undefined;
+              if(AELD[i].t.test(t) && AELD[i].h.test(h) && owns(th,AELD[i].on)) return undefined;
           }catch(e){}
-          return Reflect.apply(f,th,a); }});
+          return Reflect.apply(f,rcv(th),a); }});
     }catch(e){}
   }
   var GUARD=null;
@@ -501,18 +662,31 @@ public static class AdScriptlet
     }catch(e){}
     return GUARD;
   }
-  function setStorageItem(store,which,key,value){
+  function expandValue(value){
+    return String(value).split('$now$').join(String(Date.now()))
+      .split('$currentDate$').join(Date())
+      .split('$currentISODate$').join(new Date().toISOString());
+  }
+  function cookieName(name){
+    var n=String(name);
+    return /[^!#$%&'*+\-.0-9A-Z[\]^_`a-z|~]/.test(n) ? encodeURIComponent(n) : n;
+  }
+  function trustedCookieName(name){
+    var n=String(name);
+    return /[;=\s]/.test(n) ? encodeURIComponent(n) : n;
+  }
+  function cookieValue(value){
+    var v=expandValue(value);
+    return /[^ -:<-[\]-~]/.test(v) ? encodeURIComponent(v) : v;
+  }
+  function setStorageItem(store,which,key,value,trusted){
     try{
-      var v=String(value);
-      var map={ 'undefined':null,'$remove$':null,
-                'false':'false','true':'true','on':'on','off':'off','yes':'yes','no':'no',
-                'accept':'accept','accepted':'accepted','reject':'reject','rejected':'rejected',
-                'allowed':'allowed','denied':'denied','forbidden':'forbidden',
-                'emptyArr':'[]','emptyObj':'{}' };
-      var out;
-      if(Object.prototype.hasOwnProperty.call(map,v)) out=map[v];
+      var v=expandValue(value), out;
+      if(v==='undefined'||v==='$remove$') out=null;
+      else if(v==='emptyArr') out='[]'; else if(v==='emptyObj') out='{}'; else if(v==='emptyStr'||v==="''") out='';
+      else if(trusted||/^[A-Za-z][A-Za-z_-]{0,24}$/.test(v)) out=v;
       else if(/^-?\d+$/.test(v) && Math.abs(+v)<=32767) out=v;
-      else if(/^\{[\s\S]*\}$/.test(v) || /^\[[\s\S]*\]$/.test(v)) out=v;
+      else if(/^\{[\s\S]*\}$/.test(v) || /^\[[\s\S]*\]$/.test(v) || v==='') out=v;
       else return;
       var g=storageGuard();
       var slot = which==='session' ? g.session : g.local;
@@ -521,57 +695,90 @@ public static class AdScriptlet
       store.setItem(key,out);
     }catch(e){}
   }
-  function setLocalStorageItem(k,v){ try{ setStorageItem(W.localStorage,'local',k,v); }catch(e){} }
-  function setSessionStorageItem(k,v){ try{ setStorageItem(W.sessionStorage,'session',k,v); }catch(e){} }
-  function trustedSetCookie(name,value,ttl,path){
+  function setLocalStorageItem(k,v){ try{ setStorageItem(W.localStorage,'local',k,v===undefined?'':v,false); }catch(e){} }
+  function trustedSetLocalStorageItem(k,v){ try{ setStorageItem(W.localStorage,'local',k,v===undefined?'':v,true); }catch(e){} }
+  function setSessionStorageItem(k,v){ try{ setStorageItem(W.sessionStorage,'session',k,v===undefined?'':v,false); }catch(e){} }
+  function trustedSetSessionStorageItem(k,v){ try{ setStorageItem(W.sessionStorage,'session',k,v===undefined?'':v,true); }catch(e){} }
+  function cookieIs(name,value){
+    return document.cookie.split(';').some(function(c){ var i=c.indexOf('='); return c.slice(0,i).trim()===name&&c.slice(i+1).trim()===value; });
+  }
+  function writeCookie(name,value,path,domain,expires,reload){
+    if(cookieIs(name,value)) return;
+    document.cookie=name+'='+value+'; path='+(path||'/')+(domain?'; domain='+domain:'')+expires;
+    if(!reload||!cookieIs(name,value)) return;
+    try{ var mark='__abReload_'+name; if(sessionStorage.getItem(mark)) return; sessionStorage.setItem(mark,'1'); }catch(e){ return; }
+    location.reload();
+  }
+  function cookieDomain(args,from){
+    var d=named(args,'domain',from); if(d!==undefined) return d;
+    return /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(String(args[from]||''))?args[from]:'';
+  }
+  function trustedCookie(args,reload){
     try{
-      var exp='; expires='+new Date(Date.now()+31536000000).toUTCString();
+      var ttl=args[2], exp='; expires='+new Date(Date.now()+31536000000).toUTCString();
       if(ttl){
         var m=/^(\d+)([smhd]?)$/.exec(String(ttl));
-        if(m){
-          var mult={ '':1000,'s':1000,'m':60000,'h':3600000,'d':86400000 }[m[2]];
-          exp='; expires='+new Date(Date.now()+(+m[1])*mult).toUTCString();
-        } else if(String(ttl)==='session') exp='';
+        if(m) exp='; expires='+new Date(Date.now()+(+m[1])*{ '':1000,'s':1000,'m':60000,'h':3600000,'d':86400000 }[m[2]]).toUTCString();
+        else if(String(ttl)==='session') exp='';
+        else if(String(ttl)==='1day') exp='; expires='+new Date(Date.now()+86400000).toUTCString();
       }
-      document.cookie=encodeURIComponent(name)+'='+encodeURIComponent(String(value))+
-                      '; path='+(path||'/')+exp;
+      writeCookie(trustedCookieName(args[0]),cookieValue(args[1]===undefined?'':args[1]),args[3],cookieDomain(args,4),exp,
+                  reload||named(args,'reload',4)!==undefined);
     }catch(e){}
   }
-  function trustedClickElement(selectors,extra,delay){
-    var sels=String(selectors||'').split(/\s*,\s*/).filter(Boolean);
-    if(sels.length===0) return;
-    var wait=parseInt(delay,10); if(isNaN(wait)||wait<0) wait=0;
-    var done={}, tries=0, timer=null;
-    function run(){
-      tries++;
-      for(var i=0;i<sels.length;i++){
-        if(done[i]) continue;
-        var el=null;
-        try{ el=document.querySelector(sels[i]); }catch(e){ done[i]=1; continue; }
-        if(!el) continue;
-        try{ el.click(); done[i]=1; }catch(e){}
-      }
-      if(tries>40 && timer) clearInterval(timer);
+  function trustedSetCookie(){ trustedCookie(arguments,false); }
+  function trustedSetCookieReload(){ trustedCookie(arguments,true); }
+  function pick(selector){
+    var steps=selector.split(' >>> '), root=document, el=null;
+    for(var i=0;i<steps.length;i++){
+      el=root&&root.querySelector(steps[i]); if(!el) return null;
+      root=el.shadowRoot;
     }
-    setTimeout(function(){ run(); timer=setInterval(run,250); }, wait);
+    return el;
   }
-  function adjustSetInterval(needle,delay,boost){
-    var re=needle?toRe(needle):/.?/;
-    var d=parseInt(delay,10); var b=parseFloat(boost); if(isNaN(b)||b<=0)b=0.05;
-    try{ W.setInterval=new Proxy(W.setInterval,{apply:function(t0,th,a){
-      try{ var str=(typeof a[0]==='function')?a[0].toString():String(a[0]);
-        if((isNaN(d)||a[1]===d)&&re.test(str)) a[1]=a[1]*b; }catch(e){}
-      return Reflect.apply(t0,rcv(th),a); }}); }catch(e){} }
-  function setCookie(name,value,path){
+  function pageHolds(rule){
+    return String(rule||'').split(/\s*,\s*/).filter(Boolean).every(function(part){
+      var not=part.charAt(0)==='!'; if(not) part=part.slice(1);
+      var m=/^(cookie|localStorage|containsText):([\s\S]*)$/.exec(part); if(!m) return true;
+      var eq=m[2].indexOf('='), key=eq<0?m[2]:m[2].slice(0,eq), want=eq<0?null:m[2].slice(eq+1), n=needleOf(key), found=false;
+      try{
+        if(m[1]==='cookie') found=document.cookie.split(';').some(function(c){ var i=c.indexOf('=');
+          return n.test(c.slice(0,i<0?c.length:i).trim())&&(want===null||needleOf(want).test(c.slice(i+1).trim())); });
+        else if(m[1]==='localStorage'){ var v=W.localStorage.getItem(key); found=v!==null&&(want===null||needleOf(want).test(v)); }
+        else return true;
+      }catch(e){}
+      return found!==not;
+    });
+  }
+  function trustedClickElement(selectors,extra,delay,after){
+    var list=String(selectors||'').split(/\s*,\s*(?![^(\[]*[)\]])/).filter(Boolean), i=0, tries=0, wait=Math.max(0,parseInt(delay,10)||0);
+    if(!list.length||!pageHolds(extra)) return;
+    var text=/(?:^|,)\s*containsText:([^,]*)/.exec(String(extra||'')), says=text?needleOf(text[1]):null;
+    function step(){
+      if(i>=list.length){
+        var m=/^reloadAfterClick(?::(\d+))?$/.exec(String(after||''));
+        if(m) setTimeout(function(){ location.reload(); },+(m[1]||500));
+        return;
+      }
+      if(/^\d+$/.test(list[i])){ setTimeout(step,+list[i++]); return; }
+      var el; try{ el=pick(list[i]); }catch(e){ i++; step(); return; }
+      if(el&&(!says||says.test(el.textContent||''))){ i++; tries=0; try{ el.click(); }catch(e){} setTimeout(step,i<list.length?150:0); return; }
+      if(++tries<=60) setTimeout(step,250);
+    }
+    setTimeout(step,wait);
+  }
+  function adjustSetInterval(needle,delay,boost){ boostTimer('setInterval',needle,delay,boost); }
+  function plainCookie(args,reload){
     try{
-      var v=String(value);
-      var ok=/^(true|false|yes|no|y|n|ok|on|off|accept|accepted|reject|rejected|allow|deny|null|undefined|0|1|[0-9]{1,10})$/i;
-      if(!ok.test(v)) return;
-      var c=encodeURIComponent(name)+'='+encodeURIComponent(v)+'; path='+(path||'/')+
-            '; expires='+new Date(Date.now()+31536000000).toUTCString();
-      document.cookie=c;
+      var v=String(args[1]===undefined?'':args[1]);
+      if(v==='emptyArr') v='[]'; else if(v==='emptyObj') v='{}';
+      else if(!/^([A-Za-z][A-Za-z_-]{0,24}|\d{1,10})$/.test(v)) return;
+      writeCookie(cookieName(args[0]),v,args[2],cookieDomain(args,3),'; expires='+new Date(Date.now()+31536000000).toUTCString(),
+                  reload||named(args,'reload',3)!==undefined);
     }catch(e){}
   }
+  function setCookie(){ plainCookie(arguments,false); }
+  function setCookieReload(){ plainCookie(arguments,true); }
   function preventElementSrcLoading(tag,needle){
     var t=String(tag||'').toLowerCase(); if(!t) return;
     var re=toRe(needle);
@@ -606,141 +813,169 @@ public static class AdScriptlet
         return Reflect.apply(f,th,a); }});
     }catch(e){}
   }
-  function nodeTextWorker(sel,pat,rep,extra){
-    var tag=String(sel||''); var re=pat?toRe(pat,true):null;
-    var cond=extra&&extra.condition?toRe(extra.condition):null;
-    if(!tag||!re) return;
-    var STRUCTURAL={HTML:1,HEAD:1,BODY:1,FRAMESET:1};
-    function applies(el){ try{
-      if(!el||el.nodeType!==1) return false;
-      if(STRUCTURAL[String(el.tagName||'').toUpperCase()]) return false;
-      return !el.matches || el.matches(tag);
-    }catch(e){ return false; } }
-    function hit(el){ try{
-      if(!applies(el))return;
-      if(cond&&!cond.test(el.textContent||''))return;
-      var t=el.textContent; if(t==null)return;
-      var out=t.replace(re, rep===undefined?'':String(rep));
-      if(out!==t) el.textContent=out;
-    }catch(e){} }
-    function sweep(root){ try{
-      var els=(root||document).querySelectorAll(tag);
-      for(var i=0;i<els.length;i++) hit(els[i]);
-    }catch(e){} }
-    W.__abObs(function(added){
-      if(!added){ sweep(document); return; }
-      for(var i=0;i<added.length;i++){
-        var a=added[i];
-        try{ if(a.matches&&a.matches(tag)) hit(a); }catch(e){}
-        sweep(a);
+  function nodeText(names,rule){
+    var s=String(names||''), plain=s.toLowerCase(), byRe=/^\/.+\/[a-z]*$/.test(s)?new RegExp(s.slice(1,s.lastIndexOf('/')),'i'):null;
+    if(!s) return;
+    var STRUCTURAL={html:1,head:1,body:1,frameset:1}, left=parseInt(rule.count,10)||0, mo=null, policy=null, stopped=false;
+    function write(n,text){
+      try{ n.textContent=text; return; }catch(e){}
+      try{ policy=policy||W.trustedTypes.createPolicy('p'+Math.random().toString(36).slice(2),{createScript:function(t){ return t; }});
+           n.textContent=policy.createScript(text); }catch(e){}
+    }
+    function handle(n){
+      if(stopped||n===ME) return;
+      var name=String(n.nodeName||'').toLowerCase();
+      if(STRUCTURAL[name]||(byRe?!byRe.test(name):name!==plain)) return;
+      if(rule.parent&&!(n.parentElement&&n.parentElement.matches(rule.parent))) return;
+      var before=n.textContent; if(!before) return;
+      for(var i=0;i<rule.includes.length;i++) if(!rule.includes[i].test(before)) return;
+      if(rule.excludes&&rule.excludes.test(before)) return;
+      var after=rule.find?before.replace(rule.find,rule.put):rule.put;
+      if(after===before) return;
+      write(n,after);
+      if(left&&--left===0) stop();
+    }
+    function walk(root){ var w=document.createTreeWalker(root,5), n; while((n=w.nextNode())) handle(n); }
+    function take(records){
+      for(var i=0;i<records.length;i++) for(var j=0,a=records[i].addedNodes;j<a.length;j++){
+        try{ handle(a[j]); if(plain!=='script'&&a[j].nodeType===1&&a[j].firstChild) walk(a[j]); }catch(e){}
       }
-    });
+    }
+    function stop(){ if(stopped) return; if(mo){ take(mo.takeRecords()); mo.disconnect(); } stopped=true; }
+    mo=new MutationObserver(take);
+    mo.observe(document,{childList:true,subtree:true});
+    if(document.documentElement) walk(document.documentElement);
+    if(!rule.stay) runAt('interactive',function(){ if(rule.quitAfter) setTimeout(stop,rule.quitAfter); else stop(); });
   }
-  function rpnt(sel,pat,rep){
-    var extra={}; var c=nazwany(arguments,'condition',3); if(c!==undefined)extra.condition=c;
-    nodeTextWorker(sel,pat,rep===undefined?'':rep,extra);
+  function nodeRule(args,from,first){
+    var inc=named(args,'includes',from), exc=named(args,'excludes',from);
+    if(inc===undefined) inc=named(args,'condition',from);
+    var list=[]; if(first) list.push(toRe(first)); if(inc) list.push(toRe(inc));
+    return { includes:list, excludes:exc?toRe(exc):null, count:named(args,'sedCount',from), quitAfter:+named(args,'quitAfter',from)||0,
+             stay:Array.prototype.indexOf.call(args,'stay',from)>=0, find:null, put:'' };
   }
-  function rmntReal(sel,pat){
-    var extra={}; var c=nazwany(arguments,'condition',2); if(c!==undefined)extra.condition=c;
-    nodeTextWorker(sel,pat,'',extra);
+  function rpnt(names,pat,rep){
+    var rule=nodeRule(arguments,3); rule.put=rep===undefined?'':String(rep);
+    if(!pat&&(!rule.put||!rule.includes.length)) return;
+    if(pat) rule.find=/^\/.+\/[gimsu]*$/.test(pat)?toRe(pat,true):new RegExp(toRe(pat).source,'g');
+    nodeText(names,rule);
   }
-  function stackHas(re){
-    try{ var st=new Error().stack||''; return re.test(st); }catch(e){ return false; }
+  function removeNodeText(names,pat){ if(pat) nodeText(names,nodeRule(arguments,2,pat)); }
+  function agRemoveNodeText(names,pat,parent){
+    if(!pat) return;
+    var rule=nodeRule([],0,pat); rule.parent=parent; rule.quitAfter=5000; nodeText(names,rule);
+  }
+  function agReplaceNodeText(names,text,pat,rep){
+    if(!pat) return;
+    var rule=nodeRule([],0,text); rule.find=pat==='*'?null:toRe(pat,true); rule.put=rep===undefined?'':String(rep); rule.quitAfter=5000;
+    nodeText(names,rule);
   }
   function aost(chain,needle){
-    var parts=String(chain).split('.'); var re=needle?toRe(needle):/.?/;
-    function ins(owner,i){ if(owner==null)return; var p=parts[i];
-      if(i===parts.length-1){
-        var orig; try{ orig=owner[p]; }catch(e){ orig=undefined; }
-        try{ Object.defineProperty(owner,p,{configurable:true,
-          get:function(){ if(stackHas(re)) throw new ReferenceError(p); return orig; },
-          set:function(v){ orig=v; }}); }catch(e){}
-        return; }
-      var o; try{o=owner[p];}catch(e){return;} if(o)ins(o,i+1); }
-    ins(W,0);
+    var stack=stackMatch(needle);
+    eachOwner(chain,function(o,p){ guardProperty(o,p,function(){ if(!stack||stack()) throw new ReferenceError(p); },true); });
   }
-  function hrefSanitizer(sel,attr){
-    var selector=String(sel||'a[href]'); var source=String(attr||'?');
+  function hrefSanitizer(sel,attr,how){
+    var steps=String(attr||'text').trim().split(/\s+/), source=steps[0], change=String(how||'');
+    if(change==='base64decode') steps.push('-base64');
+    function cut(raw,names){
+      var u=new URL(raw,document.baseURI);
+      if(!names.length) u.search=''; else names.forEach(function(n){ u.searchParams.delete(n); });
+      return u.href;
+    }
     function clean(a){ try{
-      var raw=a.getAttribute('href'); if(!raw)return;
-      var out=null;
-      if(source==='text'){ out=(a.textContent||'').trim(); }
+      var raw=a.getAttribute('href'), out=null; if(!raw) return;
+      if(change.indexOf('removeParam')===0) out=cut(raw,change.charAt(11)===':'?change.slice(12).split(','):(source.charAt(0)==='?'?[source.slice(1)]:[]));
+      else if(change==='removeHash') out=raw.split('#')[0];
+      else if(source==='text') out=(a.textContent||'').trim();
       else if(source.charAt(0)==='?'){
-        var key=source.slice(1);
-        var u=new URL(raw, document.baseURI);
-        if(key) out=u.searchParams.get(key);
-        else { u.search=''; out=u.href; }
-      } else if(source.charAt(0)==='['){ out=a.getAttribute(source.slice(1,-1)); }
-      if(!out)return;
+        var key=source.slice(1), u=new URL(raw,document.baseURI);
+        out=key?u.searchParams.get(key):cut(raw,[]);
+      } else if(source.charAt(0)==='[') out=a.getAttribute(source.slice(1,-1));
+      for(var i=1;out&&i<steps.length;i++){
+        if(steps[i]==='-base64') out=atob(out.replace(/-/g,'+').replace(/_/g,'/'));
+        else if(steps[i].charAt(0)==='/'){ var m=toRe(steps[i]).exec(out); out=m?(m[1]===undefined?m[0]:m[1]):null; }
+      }
+      if(!out||out===raw) return;
       if(/^https?:/i.test(out)||out.charAt(0)==='/') a.setAttribute('href',out);
     }catch(e){} }
-    function sweep(){ try{ var els=document.querySelectorAll(selector);
+    function sweep(){ try{ var els=document.querySelectorAll(sel||'a[href]');
       for(var i=0;i<els.length;i++) clean(els[i]); }catch(e){} }
     W.__abObs(sweep);
   }
   function preventEvalIf(needle){
-    var re=needle?toRe(needle):/.?/;
+    var n=needleOf(needle); if(n.any) return;
     try{ W.eval=new Proxy(W.eval,{apply:function(t,th,a){
-      try{ if(re.test(String(a[0])))return undefined; }catch(e){}
+      try{ if(n.test(a[0])) return undefined; }catch(e){}
       return Reflect.apply(t,rcv(th),a); }}); }catch(e){}
-    try{ W.Function=new Proxy(W.Function,{construct:function(T,a){
-      try{ if(re.test(a.join(' ')))return function(){}; }catch(e){}
-      return Reflect.construct(T,a); }}); }catch(e){}
   }
-  function resolveMethod(path){
-    var parts=String(path).split('.'); var owner=W;
-    for(var i=0;i<parts.length-1;i++){
-      try{ owner=owner[parts[i]]; }catch(e){ return null; }
-      if(owner==null) return null;
+  function signatureOf(text){
+    var parts=[], cur='', q='';
+    for(var i=0;i<text.length;i++){
+      var c=text.charAt(i);
+      if(q){ if(c==='\\'){ cur+=c+text.charAt(++i); continue; } if(c===q) q=''; }
+      else if((c==='"'||c==='/')&&!cur.trim()) q=c;
+      else if(c==='|'){ parts.push(cur.trim()); cur=''; continue; }
+      cur+=c;
     }
-    var name=parts[parts.length-1];
-    var fn; try{ fn=owner[name]; }catch(e){ return null; }
-    if(typeof fn!=='function') return null;
-    return {owner:owner,name:name,fn:fn};
+    parts.push(cur.trim());
+    return parts.map(function(p){
+      if(p==='') return null;
+      if(p==='true'||p==='false'||p==='null'||p==='undefined'){ var v=pv(p); return function(a){ return a===v; }; }
+      if(p.charAt(0)==='{'){ var want; try{ want=JSON.parse(p); }catch(e){ return function(){ return false; }; }
+        return function(a){ if(a==null) return false; for(var k in want) if(String(a[k])!==String(want[k])) return false; return true; }; }
+      var n=needleOf(/^".*"$/.test(p)?p.slice(1,-1):p);
+      return function(a){ return a!==undefined&&n.test(a); };
+    });
   }
-  function suppressNativeMethod(path,argPattern,how,stackNeedle){
-    var m=resolveMethod(path); if(!m)return;
-    var re=argPattern?toRe(argPattern):/.?/;
-    var mode=String(how||'abort');
-    var stackRe=stackNeedle?toRe(stackNeedle):null;
-    try{
-      m.owner[m.name]=new Proxy(m.fn,{apply:function(t,th,a){
-        var matched=false;
-        try{ for(var i=0;i<a.length;i++){ if(re.test(String(a[i]))){ matched=true; break; } } }catch(e){}
-        if(matched&&stackRe&&!stackHas(stackRe)) matched=false;
-        if(matched){
-          if(mode==='throw') throw new ReferenceError(m.name);
-          return undefined;
-        }
-        return Reflect.apply(t,rcv(th),a); }});
-    }catch(e){}
+  function suppressNativeMethod(path,signature,how,stackNeedle){
+    var want=signatureOf(String(signature||'')), stack=stackMatch(stackNeedle), mode=String(how||'abort');
+    hook(path,function(call){
+      for(var i=0;i<want.length;i++) if(want[i]&&!want[i](call.args[i])) return;
+      if(stack&&!stack()) return;
+      if(mode==='prevent') return { result:undefined };
+      if(mode==='abort'||mode==='throw') return { error:new ReferenceError(String(path).split('.').pop()) };
+    });
   }
-  function pruneInboundObject(path,argPos,props){
-    var m=resolveMethod(path); if(!m)return;
-    var idx=parseInt(argPos,10); if(isNaN(idx))idx=0;
-    var prune=makePruner(props||'');
-    try{
-      m.owner[m.name]=new Proxy(m.fn,{apply:function(t,th,a){
-        try{ var o=a[idx]; if(o&&typeof o==='object') prune(o); }catch(e){}
-        return Reflect.apply(t,rcv(th),a); }});
-    }catch(e){}
+  function pruneArgument(path,argPos,prune,stack){
+    hook(path,function(call){ var o=call.args[parseInt(argPos,10)||0]; if(o&&typeof o==='object'&&(!stack||stack())) prune(o); });
   }
-  function replaceArgument(path,argPos,value){
-    var m=resolveMethod(path); if(!m)return;
-    var idx=parseInt(argPos,10); if(isNaN(idx))idx=0;
-    var want=pv(String(value));
-    var cond=nazwany(arguments,'condition',3);
-    var re=cond!==undefined?toRe(cond):null;
-    try{
-      m.owner[m.name]=new Proxy(m.fn,{apply:function(t,th,a){
-        try{ if(!re||re.test(String(a[idx]))) a[idx]=want; }catch(e){}
-        return Reflect.apply(t,rcv(th),a); }});
-    }catch(e){}
+  function pruneInboundObject(path,argPos,props,needles){ pruneArgument(path,argPos,makePruner(props,needles),null); }
+  function agPruneInboundObject(path,props,needles,stackNeedle){ pruneArgument(path,0,makePruner(props,needles),stackMatch(stackNeedle)); }
+  function editOf(text){
+    var out=[], cur='';
+    for(var i=1;i<text.length;i++){
+      var c=text.charAt(i);
+      if(c==='\\'){ var next=text.charAt(++i); cur+=out.length===1&&next==='/'?'/':c+next; continue; }
+      if(c==='/'&&out.length<2){ out.push(cur); cur=''; continue; }
+      cur+=c;
+    }
+    if(out.length<2) return null;
+    try{ return { re:new RegExp(out[0],cur), put:out[1] }; }catch(e){ return null; }
   }
+  function argumentRule(path,argPos,raw,condition,stackNeedle){
+    var s=String(raw==null?'':raw), pos=String(argPos==null?'':argPos), n=needleOf(condition), stack=stackMatch(stackNeedle), next;
+    if(pos==='') return;
+    if(/^repl(ace)?:\//.test(s)){ var ed=editOf(s.slice(s.indexOf(':')+1)); if(!ed) return; next=function(v){ return String(v).replace(ed.re,ed.put); }; }
+    else if(s.indexOf('add:')===0){ var by=parseFloat(s.slice(4)); if(isNaN(by)) return; next=function(v){ return Number(v)+by; }; }
+    else { if(pv(s)===NOVALUE) return; next=function(){ return pv(s); }; }
+    hook(path,function(call){
+      var i=parseInt(pos,10)||0, own=pos==='this';
+      if(!own&&i>=call.args.length) return;
+      var v=own?call.self:call.args[i];
+      if(!n.any&&!n.test(typeof v==='function'?textOf(v):v)) return;
+      if(stack&&!stack()) return;
+      if(own) call.self=next(v); else call.args[i]=next(v);
+    });
+  }
+  function replaceArgument(path,argPos,raw){ argumentRule(path,argPos,raw,named(arguments,'condition',3),''); }
+  function agReplaceArgument(path,argPos,raw,condition,stackNeedle){ argumentRule(path,argPos,raw,condition,stackNeedle); }
   function setAttr(sel,attr,value){
-    var v=value===undefined?'':String(value);
+    var v=value===undefined?'':String(value), from=/^\[([^\]=]+)\]$/.exec(v);
     function run(){ try{ var els=document.querySelectorAll(sel);
-      for(var i=0;i<els.length;i++){ try{ els[i].setAttribute(attr,v); }catch(e){} } }catch(e){} }
+      for(var i=0;i<els.length;i++){
+        var want=from?els[i].getAttribute(from[1]):v;
+        if(want!==null&&els[i].getAttribute(attr)!==want) els[i].setAttribute(attr,want);
+      } }catch(e){} }
     W.__abObs(run);
   }
   function noAbDetect(){
@@ -759,12 +994,12 @@ public static class AdScriptlet
     try{ Object.defineProperty(W,'PopAds',{value:{},writable:false,configurable:false}); }catch(e){}
     try{ Object.defineProperty(W,'popns',{value:{},writable:false,configurable:false}); }catch(e){}
   }
-  function refreshDefuser(){
-    function strip(){ try{
-      var ms=document.querySelectorAll('meta[http-equiv="refresh" i]');
-      for(var i=0;i<ms.length;i++) ms[i].parentNode.removeChild(ms[i]);
-    }catch(e){} }
-    W.__abObs(strip);
+  function refreshDefuser(delay){
+    runAt('interactive',function(){
+      var m=document.querySelector('meta[http-equiv="refresh" i][content]'); if(!m) return;
+      var s=parseFloat(delay===undefined||delay===''?m.getAttribute('content'):delay)||0;
+      setTimeout(function(){ try{ W.stop(); }catch(e){} },Math.max(0,s*1000));
+    });
   }
   function splitTop(src,from){
     var depth=0,q=0,i=from;
@@ -929,14 +1164,8 @@ public static class AdScriptlet
     }
   }
   function editInboundObject(methodPath,argPos,expr){
-    var m=resolveMethod(methodPath); if(!m)return;
-    var idx=parseInt(argPos,10); if(isNaN(idx))idx=0;
-    var plan=parseEditExpr(expr); if(!plan)return;
-    try{
-      m.owner[m.name]=new Proxy(m.fn,{apply:function(t,th,a){
-        try{ var o=a[idx]; if(o&&typeof o==='object') applyEdit(o,plan); }catch(e){}
-        return Reflect.apply(t,rcv(th),a); }});
-    }catch(e){}
+    var plan=parseEditExpr(expr); if(!plan) return;
+    hook(methodPath,function(call){ var o=call.args[parseInt(argPos,10)||0]; if(o&&typeof o==='object') applyEdit(o,plan); });
   }
   function googleIma3(){ __AB_IMA__ }
   var reg={ 'set-constant':setConstant,'set':setConstant,'abort-on-property-read':aopr,'aopr':aopr,
@@ -951,7 +1180,9 @@ public static class AdScriptlet
     'trusted-replace-xhr-response':replXhr,'replace-xhr-response':replXhr,
     'json-prune-fetch-response':jsonPruneFetch,'json-prune-xhr-response':jsonPruneXhr,
     'no-window-open-if':nowoif,'nowoif':nowoif,'window.open-defuser':nowoif,
-    'remove-node-text':rmntReal,'rmnt':rmntReal,
+    'remove-node-text':removeNodeText,'rmnt':removeNodeText,
+    'ag-remove-node-text':agRemoveNodeText,'ag-trusted-replace-node-text':agReplaceNodeText,
+    'ag-trusted-prune-inbound-object':agPruneInboundObject,'ag-trusted-replace-argument':agReplaceArgument,
     'replace-node-text':rpnt,'rpnt':rpnt,'trusted-replace-node-text':rpnt,'trusted-rpnt':rpnt,
     'abort-on-stack-trace':aost,'aost':aost,
     'href-sanitizer':hrefSanitizer,
@@ -961,23 +1192,24 @@ public static class AdScriptlet
     'trusted-edit-inbound-object':editInboundObject,
     'trusted-replace-argument':replaceArgument,
     'set-attr':setAttr,'trusted-set-attr':setAttr,
-    'trusted-set':setConstant,'trusted-set-constant':setConstant,
+    'trusted-set':trustedSet,'trusted-set-constant':trustedSet,
     'trusted-rpfr':replFetch,
-    'nobab':noAbDetect,'nofab':noAbDetect,'prevent-bab':noAbDetect,'bab-defuser':noAbDetect,
+    'nobab':noAbDetect,'nofab':noAbDetect,'prevent-fab-3.2.0':noAbDetect,'prevent-bab':noAbDetect,'bab-defuser':noAbDetect,
     'popads-dummy':popadsDummy,'popads.net':popadsDummy,
-    'refresh-defuser':refreshDefuser,
+    'refresh-defuser':refreshDefuser,'prevent-refresh':refreshDefuser,
+    'no-requestAnimationFrame-if':norafif,'norafif':norafif,'prevent-requestAnimationFrame':norafif,
     'adjust-setTimeout':adjustSetTimeout,'nano-setTimeout-booster':adjustSetTimeout,'nano-stb':adjustSetTimeout,
     'adjust-setInterval':adjustSetInterval,'nano-setInterval-booster':adjustSetInterval,'nano-sib':adjustSetInterval,
     'no-xhr-if':noXhrIf,'noxhrif':noXhrIf,'prevent-xhr':noXhrIf,
     'prevent-fetch':preventFetch,'no-fetch-if':preventFetch,'nofif':preventFetch,
     'addEventListener-defuser':aeld,'aeld':aeld,'prevent-addEventListener':aeld,
-    'set-local-storage-item':setLocalStorageItem,'trusted-set-local-storage-item':setLocalStorageItem,
-    'set-session-storage-item':setSessionStorageItem,'trusted-set-session-storage-item':setSessionStorageItem,
-    'trusted-set-cookie':trustedSetCookie,'trusted-set-cookie-reload':trustedSetCookie,
+    'set-local-storage-item':setLocalStorageItem,'trusted-set-local-storage-item':trustedSetLocalStorageItem,
+    'set-session-storage-item':setSessionStorageItem,'trusted-set-session-storage-item':trustedSetSessionStorageItem,
+    'trusted-set-cookie':trustedSetCookie,'trusted-set-cookie-reload':trustedSetCookieReload,
     'trusted-click-element':trustedClickElement,
     'prevent-setTimeout':nostif,'prevent-setInterval':nosiif,
     'prevent-window-open':nowoif,
-    'set-cookie':setCookie,'set-cookie-reload':setCookie,
+    'set-cookie':setCookie,'set-cookie-reload':setCookieReload,
     'prevent-element-src-loading':preventElementSrcLoading,
     'google-ima3':googleIma3,'google-ima':googleIma3,
     'trusted-prevent-dom-bypass':preventDomBypass,'prevent-dom-bypass':preventDomBypass,
@@ -1121,8 +1353,10 @@ public static class AdScriptlet
 
     public const string RawJsName = "__js";
 
+    private const string SourceName = "mwpage.js";
+
     private static readonly string LibraryReady =
-        Library.Replace("__AB_IMA__", AdRedirects.GoogleIma);
+        Library.Replace("__AB_IMA__", AdRedirects.GoogleIma).Replace("__MW_SOURCE__", SourceName);
 
     public static string BuildInjection(IReadOnlyList<string> hostScriptlets)
         => BuildInjection(hostScriptlets, Array.Empty<string>());
@@ -1199,11 +1433,14 @@ public static class AdScriptlet
 })();
 """;
 
+    public const string OpenTag =
+        "<script>try{document.currentScript.remove();}catch(e){}";
+
     public static string BuildInjection(IReadOnlyList<string> hostScriptlets,
                                         IReadOnlyList<string> proceduralSelectors)
     {
         var sb = new StringBuilder(LibraryReady.Length + Generic.Length + MediaWatch.Length + 256);
-        sb.Append("<script id=\"adblocker-scriptlet\">");
+        sb.Append(OpenTag);
 
         sb.Append("try{window.__adblockerActive=").Append(hostScriptlets.Count)
           .Append(";console.log('[Malward.NetworkScanner.AdBlock] active, scriptlets: ").Append(hostScriptlets.Count).Append("');}catch(e){}");
@@ -1235,7 +1472,7 @@ public static class AdScriptlet
             }
             sb.Append("]);}catch(e){}");
         }
-        sb.Append("</script>");
+        sb.Append("\n//# sourceURL=").Append(SourceName).Append("\n</script>");
         return sb.ToString();
     }
 

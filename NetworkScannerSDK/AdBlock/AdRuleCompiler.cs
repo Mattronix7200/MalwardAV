@@ -11,7 +11,8 @@ public static class AdRuleCompiler
 
     public const char StyleMark = '';
 
-    public const int FormatVersion = 13;
+    public const int FormatVersion = 18;
+    private const int MaxScriptletsPerSite = 160;
 
     public const char SourceSep = '\u0003';
 
@@ -29,6 +30,10 @@ public static class AdRuleCompiler
 
     public static AdRuleStats Build(string dir, IEnumerable<(string path, bool dnsOnly, string name)> filePaths,
                                     IEnumerable<string> inlineContents,
+                                    IReadOnlySet<string>? trustedJsSources)
+        => Build(dir, filePaths.Select(f => new AdListSource(f.path, f.dnsOnly, f.name)), inlineContents, trustedJsSources);
+
+    public static AdRuleStats Build(string dir, IEnumerable<AdListSource> lists, IEnumerable<string> inlineContents,
                                     IReadOnlySet<string>? trustedJsSources)
     {
         Directory.CreateDirectory(dir);
@@ -52,37 +57,71 @@ public static class AdRuleCompiler
         var stealthExc = new Dictionary<ulong, List<string>>();
         var permExc = new Dictionary<ulong, List<string>>();
         var proc = new Dictionary<ulong, List<string>>();
+        var paramByName = new Dictionary<ulong, List<string>>();
+        var paramOther = new List<string>();
 
         var genericExc = new HashSet<string>(StringComparer.Ordinal);
         var procExc = new HashSet<(ulong, string)>();
         var stats = new AdRuleStats();
 
-        void Feed(IEnumerable<string> lines, bool dnsOnly, bool trustedJs)
+        var sources = lists.ToList();
+        var inline = inlineContents.ToList();
+        var badfiltered = new HashSet<string>(StringComparer.Ordinal);
+        bool SurveyRules(IEnumerable<string> lines)
+        {
+            bool filterSyntax = false;
+            foreach (var line in lines)
+            {
+                filterSyntax |= line.StartsWith("||", StringComparison.Ordinal)
+                                || line.StartsWith("[Adblock", StringComparison.OrdinalIgnoreCase);
+                if (!line.Contains("badfilter", StringComparison.Ordinal)) continue;
+                var target = AdFilterRule.BadfilterTarget(line);
+                if (target != null) badfiltered.Add(target);
+            }
+            return filterSyntax;
+        }
+        var filterLists = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var source in sources)
+            if (File.Exists(source.Path) && SurveyRules(AdListReader.Lines(source.Path, source.Address)))
+                filterLists.Add(source.Path);
+        foreach (var content in inline) SurveyRules(AdListReader.Lines(content));
+        long badfilterHits = 0;
+
+        void Feed(IEnumerable<string> lines, bool dnsOnly, bool trustedJs, bool filterSyntax)
         {
             var target = dnsOnly ? blockDns : block;
             foreach (var line in lines)
             {
                 try
                 {
+                    if (badfiltered.Count > 0 && badfiltered.Contains(line.Trim())) { badfilterHits++; continue; }
+                    if (!dnsOnly && AdParamRule.Mentions(line) && !IsNote(line) && IndexOfCosmetic(line, out _) < 0)
+                    {
+                        AddParamRule(line, currentListIndex, paramByName, paramOther, stats);
+                        continue;
+                    }
                     NoteStubHost(line, stubHosts);
-                    Classify(line, target, currentListIndex, allow, generic, specific, netByToken, netNoToken, scriptlet, hideExc, replaces, stealthExc, permExc, proc, genericExc, procExc, stats, dnsOnly, trustedJs, domainBlocks);
+                    Classify(line, target, currentListIndex, allow, generic, specific, netByToken, netNoToken, scriptlet, hideExc, replaces, stealthExc, permExc, proc, genericExc, procExc, stats, dnsOnly, trustedJs, domainBlocks, filterSyntax && !dnsOnly);
                 }
                 catch {  }
             }
         }
 
-        foreach (var (path, dnsOnly, name) in filePaths)
+        foreach (var (path, dnsOnly, name, address) in sources)
         {
             if (!File.Exists(path)) continue;
             listNames.Add(string.IsNullOrWhiteSpace(name) ? Path.GetFileName(path) : name);
             currentListIndex = (ushort)(listNames.Count - 1);
-            Feed(File.ReadLines(path), dnsOnly,
-                 trustedJsSources != null && trustedJsSources.Contains(path));
+            Feed(AdListReader.Lines(path, address), dnsOnly,
+                 trustedJsSources != null && trustedJsSources.Contains(path),
+                 filterLists.Contains(path));
         }
         listNames.Add("Reguły wbudowane i własne");
         currentListIndex = (ushort)(listNames.Count - 1);
-        foreach (var content in inlineContents)
-            Feed(SplitLines(content), false, false);
+        Feed(AdPrivacy.RequiredParamRules, false, false, true);
+        foreach (var content in inline)
+            Feed(AdListReader.Lines(content), false, false, true);
+        stats.Badfiltered = badfilterHits;
         File.WriteAllLines(Path.Combine(dir, "lists.txt"), listNames);
 
         foreach (var (host, src, dnsOnly) in domainBlocks)
@@ -102,7 +141,7 @@ public static class AdRuleCompiler
         stats.AllowDomains = WriteHashes(Path.Combine(dir, "allow.bin"),
                                          allow.Select(h => (h, (ushort)0)).ToList(), null);
 
-        var gen = generic.Where(IsSafeSelector).ToList();
+        var gen = generic.Where(IsSafeSelector).Distinct(StringComparer.Ordinal).ToList();
         int beforeExceptions = gen.Count;
         if (genericExc.Count > 0) gen.RemoveAll(genericExc.Contains);
         stats.CosmeticExceptions = beforeExceptions - gen.Count;
@@ -111,16 +150,19 @@ public static class AdRuleCompiler
                 if (proc.TryGetValue(h, out var lp)) { if (lp.Remove(sel)) stats.CosmeticExceptions++; }
         if (gen.Count > GenericCap) gen = gen.GetRange(0, GenericCap);
         File.WriteAllText(Path.Combine(dir, "generic.css"), BuildCss(gen));
+        File.WriteAllLines(Path.Combine(dir, "generic.txt"), gen);
         stats.CosmeticGeneric = gen.Count;
 
         stats.NetworkRules = WriteIndexed(Path.Combine(dir, "net.idx"), Path.Combine(dir, "net.dat"), netByToken);
         stats.CosmeticSpecific = WriteIndexed(Path.Combine(dir, "cos.idx"), Path.Combine(dir, "cos.dat"), specific);
-        stats.ScriptletConflicts = DropCompetingNodeRewrites(scriptlet);
         stats.Scriptlets = WriteIndexed(Path.Combine(dir, "scr.idx"), Path.Combine(dir, "scr.dat"), scriptlet);
         stats.HideExceptions = WriteIndexed(Path.Combine(dir, "hide.idx"), Path.Combine(dir, "hide.dat"), hideExc);
         stats.StealthExceptions = WriteIndexed(Path.Combine(dir, "stealth.idx"), Path.Combine(dir, "stealth.dat"), stealthExc);
         WriteIndexed(Path.Combine(dir, "perm.idx"), Path.Combine(dir, "perm.dat"), permExc);
         stats.Procedural = WriteIndexed(Path.Combine(dir, "proc.idx"), Path.Combine(dir, "proc.dat"), proc);
+
+        WriteIndexed(Path.Combine(dir, "param.idx"), Path.Combine(dir, "param.dat"), paramByName);
+        File.WriteAllLines(Path.Combine(dir, "param.txt"), paramOther);
 
         File.WriteAllLines(Path.Combine(dir, "netnotoken.txt"), netNoToken);
         File.WriteAllLines(Path.Combine(dir, "replace.txt"), replaces);
@@ -133,7 +175,7 @@ public static class AdRuleCompiler
             $"cosG={stats.CosmeticGeneric}\ncosS={stats.CosmeticSpecific}\nscr={stats.Scriptlets}\n" +
             $"hide={stats.HideExceptions}\nskip={stats.ScriptletSkipped}\n" +
             $"replace={stats.ReplaceRules}\nstealth={stats.StealthExceptions}\n" +
-            $"proc={stats.Procedural}\n");
+            $"proc={stats.Procedural}\nbadfilter={stats.Badfiltered}\nparam={stats.ParamRules}\n");
 
         return stats;
     }
@@ -147,10 +189,10 @@ public static class AdRuleCompiler
         Dictionary<ulong, List<string>> proc,
         HashSet<string> genericExc, HashSet<(ulong, string)> procExc,
         AdRuleStats stats, bool dnsOnly = false, bool trustedJs = false,
-        List<(string host, ushort src, bool dnsOnly)>? domainBlocks = null)
+        List<(string host, ushort src, bool dnsOnly)>? domainBlocks = null, bool filterSyntax = false)
     {
         var line = raw.Trim();
-        if (line.Length == 0 || line[0] == '!' || line[0] == '[') return;
+        if (IsNote(line)) return;
 
         if (AdReplaceRule.LooksLikeReplace(line))
         {
@@ -223,10 +265,14 @@ public static class AdRuleCompiler
                 return;
             }
 
-            if (isExceptionRule) { genericExc.Add(body); }
-
-            if (domainsPart.Length == 0) { if (!isExceptionRule) generic.Add(body); }
-            else
+            bool everywhere = domainsPart.Split(',', StringSplitOptions.RemoveEmptyEntries)
+                                         .All(d => d.TrimStart().StartsWith('~'));
+            if (everywhere)
+            {
+                if (isExceptionRule) genericExc.Add(body);
+                else generic.Add(body);
+            }
+            if (domainsPart.Length > 0)
                 foreach (var d in domainsPart.Split(',', StringSplitOptions.RemoveEmptyEntries))
                 {
                     var tok = d.Trim();
@@ -241,12 +287,14 @@ public static class AdRuleCompiler
             return;
         }
 
+        line = WithoutHostNote(line);
+
         if ((line[0] is '0' or '1' or ':') && (line.Contains(' ') || line.Contains('\t')))
         {
             var parts = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-            if (parts.Length >= 2 && (parts[0] is "0.0.0.0" or "127.0.0.1" or "::" or "::1"))
+            if (parts.Length >= 2 && IsSinkhole(parts[0]))
             {
-                for (int i = 1; i < parts.Length; i++)
+                for (int i = 1; i < parts.Length && parts[i][0] != '#'; i++)
                 {
                     var h = parts[i].Trim().TrimEnd('.').ToLowerInvariant();
                     if (h != "localhost" && h.Contains('.')) block.Add((AdRuleHash.Fnv1a(h), src));
@@ -304,28 +352,7 @@ public static class AdRuleCompiler
             return;
         }
 
-        if (isException && line.Contains('$'))
-        {
-            var optPart = line[(line.IndexOf('$') + 1)..];
-            char flag = '\0';
-            if (Contains(optPart, "elemhide") || Contains(optPart, "ehide")) flag = 'e';
-            else if (Contains(optPart, "generichide") || Contains(optPart, "ghide")) flag = 'g';
-            else if (Contains(optPart, "specifichide") || Contains(optPart, "shide")) flag = 's';
-            if (flag != '\0')
-            {
-                var patt = line[2..line.IndexOf('$')];
-                if (patt.StartsWith("||")) patt = patt[2..];
-                var domain = patt.TrimEnd('^', '/').TrimEnd('.').ToLowerInvariant();
-                if (domain.Length > 0 && domain.Contains('.') && !domain.Contains('*') && !domain.Contains('/'))
-                {
-                    ulong h = AdRuleHash.Fnv1a(domain);
-                    if (!hideExc.TryGetValue(h, out var fl)) hideExc[h] = fl = new();
-                    var fs = flag.ToString();
-                    if (!fl.Contains(fs)) fl.Add(fs);
-                }
-                return;
-            }
-        }
+        if (isException && AddPageFlags(line, hideExc)) return;
 
         if (TryPureDomainRule(line, out var host))
         {
@@ -334,33 +361,19 @@ public static class AdRuleCompiler
                 allow.Add(AdRuleHash.Fnv1a(host));
 
                 var exceptionRule = AdFilterRule.Parse(line);
-                if (exceptionRule != null)
-                {
-                    if (exceptionRule.Token.Length >= 3)
-                    {
-                        ulong ht = AdRuleHash.Fnv1a(exceptionRule.Token);
-                        if (!netByToken.TryGetValue(ht, out var lw)) netByToken[ht] = lw = new();
-                        lw.Add($"{src}{SourceSep}{line}");
-                    }
-                    else netNoToken.Add($"{src}{SourceSep}{line}");
-                }
+                if (exceptionRule != null) AddNetworkRule(exceptionRule, line, src, netByToken, netNoToken);
             }
             else if (domainBlocks != null) domainBlocks.Add((host, src, dnsOnly));
             else block.Add((AdRuleHash.Fnv1a(host), src));
             return;
         }
 
-        if (line.Contains("||") || line.StartsWith("|") || line.Contains('/') || line.Contains('*') || line.Contains('^'))
+        if (line[0] == '#') return;
+
+        if (LooksLikeUrlRule(line, filterSyntax))
         {
             var rule = AdFilterRule.Parse(line);
-            if (rule == null) return;
-            if (rule.Token.Length >= 3)
-            {
-                ulong h = AdRuleHash.Fnv1a(rule.Token);
-                if (!netByToken.TryGetValue(h, out var list)) netByToken[h] = list = new();
-                list.Add($"{src}{SourceSep}{line}");
-            }
-            else netNoToken.Add($"{src}{SourceSep}{line}");
+            if (rule != null) AddNetworkRule(rule, line, src, netByToken, netNoToken);
             return;
         }
 
@@ -368,8 +381,95 @@ public static class AdRuleCompiler
         if (plain.Contains('.') && !plain.Contains(' ')) block.Add((AdRuleHash.Fnv1a(plain), src));
     }
 
-    private static bool Contains(string s, string needle) =>
-        s.Contains(needle, StringComparison.OrdinalIgnoreCase);
+    private static bool IsSinkhole(string address) =>
+        address is "0.0.0.0" or "127.0.0.1" or "::" or "::1"
+        || address.StartsWith(CertPolskaSinkhole, StringComparison.Ordinal);
+
+    private const string CertPolskaSinkhole = "195.187.6.";
+
+    private static string WithoutHostNote(string line)
+    {
+        int space = line.IndexOfAny(new[] { ' ', '\t' });
+        return space > 0 && line.AsSpan(space).TrimStart().StartsWith("#") ? line[..space] : line;
+    }
+
+    private static bool IsNote(string line) => line.Length == 0 || line[0] is '!' or '[';
+
+    private static void AddParamRule(string line, ushort src, Dictionary<ulong, List<string>> byName,
+        List<string> others, AdRuleStats stats)
+    {
+        var rule = AdParamRule.Parse(line);
+        if (rule == null) return;
+        stats.ParamRules++;
+        AddRecord(rule.Key, line.Trim(), src, byName, others);
+    }
+
+    private static void AddNetworkRule(AdFilterRule rule, string line, ushort src,
+        Dictionary<ulong, List<string>> byKey, List<string> withoutKey)
+        => AddRecord(rule.Key, line, src, byKey, withoutKey);
+
+    private static void AddRecord(string name, string line, ushort src,
+        Dictionary<ulong, List<string>> byKey, List<string> withoutKey)
+    {
+        var record = $"{src}{SourceSep}{line}";
+        if (name.Length == 0) { withoutKey.Add(record); return; }
+        ulong key = AdRuleHash.Fnv1a(name);
+        if (!byKey.TryGetValue(key, out var list)) byKey[key] = list = new();
+        list.Add(record);
+    }
+
+    private static readonly HashSet<string> FileEndings = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "js", "css", "gif", "jpg", "jpeg", "png", "svg", "webp", "php", "html", "htm", "asp", "aspx",
+        "ashx", "cgi", "swf", "json", "xml", "mp4", "txt",
+    };
+
+    private static bool LooksLikeUrlRule(string line, bool filterSyntax)
+    {
+        if (line.IndexOfAny(new[] { '|', '/', '*', '^' }) >= 0) return true;
+        if (!filterSyntax || line.Any(char.IsWhiteSpace)) return false;
+
+        var (pattern, options) = AdFilterRule.Split(line.StartsWith("@@", StringComparison.Ordinal) ? line[2..] : line);
+        if (pattern.Length == 0) return options.Length > 0;
+        if (pattern.Length < 4 || pattern.All(char.IsLetterOrDigit)) return false;
+        if (options.Length > 0) return true;
+        bool hostLike = pattern.Contains('.') && char.IsLetterOrDigit(pattern[0]) && char.IsLetter(pattern[^1])
+                        && pattern.All(c => char.IsLetterOrDigit(c) || c is '.' or '-' or '_');
+        return !hostLike || FileEndings.Contains(pattern[(pattern.LastIndexOf('.') + 1)..]);
+    }
+
+    private static bool AddPageFlags(string line, Dictionary<ulong, List<string>> flags)
+    {
+        var (pattern, options) = AdFilterRule.Split(line[2..]);
+        var found = new List<string>();
+        foreach (var option in options)
+        {
+            var flag = option switch
+            {
+                "elemhide" or "ehide" => "e",
+                "generichide" or "ghide" => "g",
+                "specifichide" or "shide" => "s",
+                "document" or "doc" => "d",
+                "urlblock" => "u",
+                "jsinject" => "j",
+                _ => "",
+            };
+            if (flag.Length > 0) found.Add(flag);
+        }
+        if (found.Count == 0) return false;
+        if (options.Any(o => o.Contains('=') || o.EndsWith("-party", StringComparison.Ordinal))) return !found.Contains("d");
+
+        var host = pattern;
+        if (host.StartsWith("||", StringComparison.Ordinal)) host = host[2..];
+        host = host.TrimEnd('^', '/', '|', '*').TrimEnd('.').ToLowerInvariant();
+        if (host.Contains('.') && host.IndexOfAny(new[] { '*', '/', '^', '|' }) < 0)
+        {
+            ulong key = AdRuleHash.Fnv1a(host);
+            if (!flags.TryGetValue(key, out var list)) flags[key] = list = new();
+            foreach (var flag in found) if (!list.Contains(flag)) list.Add(flag);
+        }
+        return !found.Contains("d");
+    }
 
     public const int SelectorsPerRule = 20;
 
@@ -398,19 +498,30 @@ public static class AdRuleCompiler
         if (sel.Contains("/*") || sel.Contains("*/")) return false;
         if (sel.Contains('\\')) return false;
         if (IsProceduralSelector(sel)) return false;
-        if (sel.StartsWith(",") || sel.EndsWith(",")) return false;
+        if (sel.StartsWith(",") || sel.EndsWith(",") || sel.StartsWith("^")) return false;
         if (sel.EndsWith(">") || sel.EndsWith("+") || sel.EndsWith("~")) return false;
 
-        int round = 0, square = 0;
+        int round = 0, square = 0, insideHas = 0;
         char quote = '\0';
-        foreach (var c in sel)
+        for (int i = 0; i < sel.Length; i++)
         {
+            char c = sel[i];
+            if (square == 0 && quote == '\0' && c is '#' or '.'
+                && (i + 1 >= sel.Length || !StartsName(sel[i + 1]) || (c == '.' && char.IsDigit(sel[i + 1])))) return false;
             if (quote != '\0') { if (c == quote) quote = '\0'; continue; }
             switch (c)
             {
                 case '"': case '\'': quote = c; break;
-                case '(': round++; break;
-                case ')': round--; if (round < 0) return false; break;
+                case '(':
+                    round++;
+                    if (!sel.AsSpan(0, i).EndsWith(":has")) break;
+                    if (insideHas > 0) return false;
+                    insideHas = round;
+                    break;
+                case ')':
+                    if (round == insideHas) insideHas = 0;
+                    if (--round < 0) return false;
+                    break;
                 case '[': square++; break;
                 case ']': square--; if (square < 0) return false; break;
             }
@@ -418,36 +529,7 @@ public static class AdRuleCompiler
         return round == 0 && square == 0 && quote == '\0';
     }
 
-    private static readonly HashSet<string> NodeTextRewriters = new(StringComparer.Ordinal)
-    {
-        "replace-node-text", "rpnt", "trusted-replace-node-text", "trusted-rpnt",
-        "xml-prune", "trusted-set-attr",
-    };
-
-    private static long DropCompetingNodeRewrites(Dictionary<ulong, List<string>> scriptlet)
-    {
-        long dropped = 0;
-        foreach (var items in scriptlet.Values)
-        {
-            if (items.Count < 2) continue;
-            HashSet<string>? taken = null;
-            for (int i = 0; i < items.Count; i++)
-            {
-                var record_ = items[i];
-                var plainEntry = record_.Length > 0 && record_[0] == ExcludeMark ? record_[1..] : record_;
-                var segments = plainEntry.Split(AdScriptlet.Sep);
-                if (segments.Length < 2 || !NodeTextRewriters.Contains(segments[0])) continue;
-
-                var cacheKey = segments[1];
-                taken ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                if (taken.Add(cacheKey)) continue;
-
-                items.RemoveAt(i--);
-                dropped++;
-            }
-        }
-        return dropped;
-    }
+    private static bool StartsName(char c) => char.IsLetterOrDigit(c) || c is '_' or '-' || c > 127;
 
     private static void AddRawJs(string domainsPart, string js,
         Dictionary<ulong, List<string>> scriptlet, AdRuleStats stats)
@@ -463,7 +545,7 @@ public static class AdRuleCompiler
             if (domain.Length == 0 || !domain.Contains('.')) continue;
             ulong h = AdRuleHash.Fnv1a(domain);
             if (!scriptlet.TryGetValue(h, out var list)) scriptlet[h] = list = new();
-            if (list.Count < 40 && !list.Contains(spec)) list.Add(spec);
+            if (list.Count < MaxScriptletsPerSite && !list.Contains(spec)) list.Add(spec);
         }
     }
 
@@ -474,6 +556,7 @@ public static class AdRuleCompiler
         if (domainsPart.Length == 0) return;
         var tokens = SplitScriptletArgs(inner, adguard);
         if (tokens.Count == 0 || tokens[0].Length == 0) return;
+        if (adguard && OwnArgumentOrder.Contains(tokens[0])) tokens[0] = "ag-" + tokens[0];
         var spec = string.Join(AdScriptlet.Sep, tokens);
 
         foreach (var d in domainsPart.Split(',', StringSplitOptions.RemoveEmptyEntries))
@@ -485,43 +568,71 @@ public static class AdRuleCompiler
             ulong h = AdRuleHash.Fnv1a(domain);
             if (!scriptlet.TryGetValue(h, out var list)) scriptlet[h] = list = new();
             var entry = exclude || isExceptionRule ? ExcludeMark + spec : spec;
-            if (list.Count < 40 && !list.Contains(entry)) list.Add(entry);
+            if (list.Count < MaxScriptletsPerSite && !list.Contains(entry)) list.Add(entry);
         }
     }
 
-    private static List<string> SplitScriptletArgs(string s, bool adguard)
+    private static readonly HashSet<string> OwnArgumentOrder = new(StringComparer.Ordinal)
     {
-        var res = new List<string>();
-        var cur = new StringBuilder();
-        char quote = '\0';
+        "remove-node-text", "trusted-replace-node-text", "trusted-prune-inbound-object", "trusted-replace-argument",
+    };
+
+    internal static List<string> SplitScriptletArgs(string s, bool adguard)
+    {
+        var args = new List<string>();
+        int pos = 0;
+        while (pos <= s.Length)
+        {
+            while (pos < s.Length && char.IsWhiteSpace(s[pos])) pos++;
+            if (pos < s.Length && s[pos] is '\'' or '"' or '`')
+            {
+                int close = NextUnescaped(s, pos + 1, s[pos]);
+                int after = close + 1;
+                while (close >= 0 && after < s.Length && char.IsWhiteSpace(s[after])) after++;
+                if (close >= 0 && (after >= s.Length || s[after] == ','))
+                {
+                    args.Add(Unescape(s[(pos + 1)..close], s[pos], adguard));
+                    pos = after + 1;
+                    if (after >= s.Length) break;
+                    continue;
+                }
+            }
+            int end = NextUnescaped(s, pos, ',');
+            if (end < 0) end = s.Length;
+            args.Add(Unescape(s[pos..end].TrimEnd(), ',', false));
+            pos = end + 1;
+        }
+
+        while (args.Count > 0 && args[^1].Length == 0) args.RemoveAt(args.Count - 1);
+        if (args.Count > 0 && args[0].Length == 0) args.Clear();
+        return args;
+    }
+
+    private static int NextUnescaped(string s, int from, char wanted)
+    {
+        for (int i = from; i < s.Length; i++)
+        {
+            if (s[i] == '\\') i++;
+            else if (s[i] == wanted) return i;
+        }
+        return -1;
+    }
+
+    private static string Unescape(string s, char mark, bool doubled)
+    {
+        if (!s.Contains('\\')) return s;
+        var sb = new StringBuilder(s.Length);
         for (int i = 0; i < s.Length; i++)
         {
-            char c = s[i];
-            if (quote != '\0')
+            if (s[i] == '\\' && i + 1 < s.Length)
             {
-
-                if (c == '\\' && i + 1 < s.Length && (s[i + 1] == quote || s[i + 1] == '\\'))
-                    cur.Append(s[++i]);
-                else if (c == quote) quote = '\0';
-                else cur.Append(c);
+                if (s[i + 1] == mark || (doubled && s[i + 1] == '\\')) { sb.Append(s[++i]); continue; }
+                sb.Append(s[i]).Append(s[++i]);
+                continue;
             }
-            else if (c == '`' || (adguard && (c == '\'' || c == '"'))) quote = c;
-            else if (c == '\\' && i + 1 < s.Length && s[i + 1] == ',') { cur.Append(','); i++; }
-            else if (c == ',') { res.Add(cur.ToString().Trim()); cur.Clear(); }
-            else cur.Append(c);
+            sb.Append(s[i]);
         }
-        if (cur.Length > 0 || res.Count > 0) res.Add(cur.ToString().Trim());
-
-        while (res.Count > 0 && res[^1].Length == 0) res.RemoveAt(res.Count - 1);
-        if (res.Count > 0 && res[0].Length == 0) res.Clear();
-
-        for (int k = 0; k < res.Count; k++)
-        {
-            var t = res[k];
-            if (t.Length >= 2 && (t[0] == '\'' || t[0] == '"') && t[^1] == t[0])
-                res[k] = t[1..^1];
-        }
-        return res;
+        return sb.ToString();
     }
 
     private static long WriteHashes(string path, List<(ulong h, ushort src)> hashes, string? srcPath)
@@ -583,13 +694,6 @@ public static class AdRuleCompiler
         return total;
     }
 
-    private static IEnumerable<string> SplitLines(string content)
-    {
-        using var reader = new StringReader(content);
-        string? line;
-        while ((line = reader.ReadLine()) != null) yield return line;
-    }
-
     private static readonly string[] CosmeticMarks =
         { "#@?#", "#@$#", "#@%#", "#@#", "#?#", "#$#", "#%#", "##" };
 
@@ -620,7 +724,8 @@ public static class AdRuleCompiler
     private static bool IsProceduralSelector(string sel) =>
         sel.Contains(":-abp-") || sel.Contains(":has-text(") || sel.Contains(":matches-")
         || sel.Contains(":xpath(") || sel.Contains(":upward(") || sel.Contains(":style(")
-        || sel.Contains(":watch-attr") || sel.Contains(":remove()") || sel.Contains(":min-text-length");
+        || sel.Contains(":watch-attr") || sel.Contains(":remove()") || sel.Contains(":min-text-length")
+        || sel.Contains(":shadow(");
 
 
     private static void NoteStubHost(string line, HashSet<string> stubHosts)

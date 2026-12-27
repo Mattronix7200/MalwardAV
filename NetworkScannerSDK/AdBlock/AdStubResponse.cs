@@ -13,6 +13,14 @@ public static class AdStubResponse
     public static async Task WriteAsync(Stream client, AdResourceType type, string? redirect,
                                         string url, string marker, CancellationToken ct)
     {
+        if (type == AdResourceType.WebSocket)
+        {
+            await client.WriteAsync(Encoding.ASCII.GetBytes(
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n" + marker + "\r\n"), ct);
+            await client.FlushAsync(ct);
+            return;
+        }
+
         var resource = AdRedirects.Get(redirect) ?? AdRedirects.GuessByUrl(url);
         if (resource != null)
         {
@@ -29,6 +37,18 @@ public static class AdStubResponse
     {
         var (contentType, body) = Neutral(type);
         return SendAsync(client, contentType, body, marker, ct);
+    }
+
+    public static async Task WriteRedirectAsync(Stream client, string address, CancellationToken ct)
+    {
+        await client.WriteAsync(Encoding.Latin1.GetBytes(
+            "HTTP/1.1 307 Temporary Redirect\r\n"
+            + $"Location: {address}\r\n"
+            + "Content-Length: 0\r\n"
+            + "Cache-Control: no-store\r\n"
+            + AdMarker
+            + "\r\n"), ct);
+        await client.FlushAsync(ct);
     }
 
     public static async Task<bool> TryWriteSubresourceAsync(Stream client, string rawHeaders, string host,
@@ -89,7 +109,7 @@ public static class AdStubResponse
         AdResourceType.Script => ("application/javascript", Array.Empty<byte>()),
         AdResourceType.Stylesheet => ("text/css", Array.Empty<byte>()),
         AdResourceType.XmlHttpRequest => ("application/json", Encoding.ASCII.GetBytes("{}")),
-        AdResourceType.Document => ("text/html; charset=utf-8",
+        AdResourceType.Document or AdResourceType.Subdocument => ("text/html; charset=utf-8",
                                     Encoding.UTF8.GetBytes("<!doctype html><title></title>")),
         _ => ("text/plain", Array.Empty<byte>()),
     };

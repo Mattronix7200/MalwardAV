@@ -16,12 +16,13 @@ public sealed class AdRuleStats
     public long HideExceptions;
     public long ScriptletSkipped;
 
-    public long ScriptletConflicts;
 
     public long CosmeticExceptions;
     public long ReplaceRules;
     public long StealthExceptions;
     public long Procedural;
+    public long Badfiltered;
+    public long ParamRules;
     public long DbBytes;
 }
 
@@ -33,15 +34,21 @@ public sealed class AdRuleStore : IDisposable
     private AdMmap? _stealthIdx, _stealthDat;
     private AdMmap? _permIdx, _permDat;
     private AdMmap? _procIdx, _procDat;
+    private AdMmap? _paramIdx, _paramDat;
     private AdMmap? _blockSrc, _blockDnsSrc, _blockHttpSrc;
     private string[] _listNames = Array.Empty<string>();
     private string _genericCss = "";
-    private List<(AdFilterRule rule, string list)> _netNoToken = new();
+    private List<NetRule> _netNoToken = new();
     private List<AdReplaceRule> _replace = new();
+    private List<AdParamRule> _paramOther = new();
 
-    private readonly ConcurrentDictionary<string, AdFilterRule?> _ruleCache = new();
+    private readonly record struct NetRule(AdFilterRule Rule, string List);
 
-    private const int RuleCacheCap = 1500;
+    private readonly ConcurrentDictionary<ulong, NetRule[]> _buckets = new();
+    private readonly ConcurrentDictionary<ulong, AdParamRule[]> _paramBuckets = new();
+    private int _cachedRules;
+
+    private const int CachedRulesCap = 8000;
 
     public AdRuleStats Stats { get; private set; } = new();
     public bool IsLoaded { get; private set; }
@@ -64,6 +71,8 @@ public sealed class AdRuleStore : IDisposable
         _permDat = AdMmap.OpenOrNull(P("perm.dat"));
         _procIdx = AdMmap.OpenOrNull(P("proc.idx"));
         _procDat = AdMmap.OpenOrNull(P("proc.dat"));
+        _paramIdx = AdMmap.OpenOrNull(P("param.idx"));
+        _paramDat = AdMmap.OpenOrNull(P("param.dat"));
         _blockSrc = AdMmap.OpenOrNull(P("blocksrc.bin"));
         _blockDnsSrc = AdMmap.OpenOrNull(P("blockdnssrc.bin"));
         _blockHttpSrc = AdMmap.OpenOrNull(P("blockhttpsrc.bin"));
@@ -81,25 +90,29 @@ public sealed class AdRuleStore : IDisposable
         _genericCss = File.Exists(P("generic.css")) ? File.ReadAllText(P("generic.css")) : "";
         _netNoToken = LoadNoToken();
         _replace = LoadReplace();
-        _ruleCache.Clear();
+        _paramOther = File.Exists(P("param.txt")) ? ParseParamRules(File.ReadLines(P("param.txt"))) : new List<AdParamRule>();
+        _buckets.Clear();
+        _paramBuckets.Clear();
         Stats = ReadMeta();
         IsLoaded = _block != null || _netIdx != null || _blockDns != null
                    || _cosIdx != null || _scrIdx != null || _procIdx != null
-                   || _genericCss.Length > 0 || _netNoToken.Count > 0;
+                   || _genericCss.Length > 0 || _netNoToken.Count > 0
+                   || _paramIdx != null || _paramOther.Count > 0;
     }
 
-    private List<(AdFilterRule rule, string list)> LoadNoToken()
+    private List<NetRule> LoadNoToken()
+        => File.Exists(P("netnotoken.txt")) ? ParseRules(File.ReadLines(P("netnotoken.txt"))) : new List<NetRule>();
+
+    private List<NetRule> ParseRules(IEnumerable<string> lines)
     {
-        var list = new List<(AdFilterRule, string)>();
-        var f = P("netnotoken.txt");
-        if (!File.Exists(f)) return list;
-        foreach (var line in File.ReadLines(f))
+        var rules = new List<NetRule>();
+        foreach (var line in lines)
         {
-            var (ruleText, itemName) = SplitSourcePrefix(line);
-            var r = AdFilterRule.Parse(ruleText);
-            if (r != null) list.Add((r, itemName));
+            var (text, list) = SplitSourcePrefix(line);
+            var rule = AdFilterRule.Parse(text);
+            if (rule != null) rules.Add(new NetRule(rule, list));
         }
-        return list;
+        return rules;
     }
 
     public bool IsBlockedDomain(string host, bool dnsLayer = true)
@@ -156,65 +169,68 @@ public sealed class AdRuleStore : IDisposable
         return ListNameAt(src.ReadUInt16(off));
     }
 
-    public bool ShouldBlockRequest(string url, string host, string? docHost, AdResourceType type)
-        => ShouldBlockRequest(url, host, docHost, type, out _);
-
-    public bool ShouldBlockRequest(string url, string host, string? docHost, AdResourceType type, out string rule)
-        => ShouldBlockRequest(url, host, docHost, type, out rule, out _);
-
-    public bool ShouldBlockRequest(string url, string host, string? docHost, AdResourceType type,
-        out string rule, out string? redirect)
-        => ShouldBlockRequest(url, host, docHost, type, out rule, out redirect, out _);
-
-    public bool ShouldBlockRequest(string url, string host, string? docHost, AdResourceType type,
-        out string rule, out string? redirect, out string listName)
+    public AdMatch? Match(AdRequest request)
     {
-        rule = ""; redirect = null; listName = "";
-        host = AdRuleHash.NormalizeHost(host);
-
-        if (MatchNet(url, host, docHost, type, exceptions: true, out _) != null) return false;
-
-        var rr = MatchNet(url, host, docHost, type, exceptions: false, out listName, redirectOnly: true);
-        if (rr != null && !rr.RedirectOnly) { rule = rr.Raw; redirect = rr.Redirect; return true; }
-
-        var dm = BlockedDomainRule(host, out var domainListName);
-        if (dm != null) { rule = "||" + dm + "^"; listName = domainListName; return true; }
-
-        var nr = MatchNet(url, host, docHost, type, exceptions: false, out listName);
-        if (nr != null) { rule = nr.Raw; redirect = nr.Redirect; return true; }
-        listName = "";
-        return false;
-    }
-
-    private AdFilterRule? MatchNet(string url, string host, string? docHost, AdResourceType type,
-        bool exceptions, out string listName, bool redirectOnly = false)
-    {
-        listName = "";
-        foreach (var tok in Tokenize(url))
+        NetRule? block = null, important = null, exception = null, redirectOnly = null;
+        foreach (var candidate in Candidates(request))
         {
-            if (_netIdx == null || _netDat == null) break;
-            if (!IdxFind(_netIdx, AdRuleHash.Fnv1a(tok), out long off, out int len)) continue;
-            foreach (var textLine in ReadLines(_netDat, off, len))
+            var rule = candidate.Rule;
+            if (rule.IsException)
             {
-                var (raw, itemName) = SplitSourcePrefix(textLine);
-                bool isExc = raw.StartsWith("@@", StringComparison.Ordinal);
-                if (isExc != exceptions) continue;
-                var rule = GetRule(raw);
-                if (rule == null) continue;
-                if (redirectOnly && rule.Redirect == null) continue;
-
-                if (!redirectOnly && !exceptions && rule.RedirectOnly) continue;
-                if (rule.Matches(url, host, docHost, type)) { listName = itemName; return rule; }
+                if (rule.RedirectOnly || (exception is { } known && (known.Rule.Important || !rule.Important))) continue;
+                if (rule.Matches(request)) exception = candidate;
+            }
+            else if (rule.RedirectOnly)
+            {
+                if (redirectOnly == null && rule.Matches(request)) redirectOnly = candidate;
+            }
+            else if (rule.Important)
+            {
+                if (important == null && rule.Matches(request)) important = candidate;
+            }
+            else if (block == null || (block.Value.Rule.Redirect == null && rule.Redirect != null))
+            {
+                if (rule.Matches(request)) block = candidate;
             }
         }
-        foreach (var (r, itemName) in _netNoToken)
+
+        if (exception is { Rule.Important: true }) return null;
+        if (important == null && (exception != null || IsPageExempt(request))) return null;
+
+        var chosen = important ?? block;
+        if (chosen is not { Rule.Redirect: not null } && important == null
+            && BlockedDomainRule(request.Host, out var domainList) is { } domain)
+            return new AdMatch("||" + domain + "^", redirectOnly?.Rule.Redirect, domainList);
+
+        return chosen is { } hit
+            ? new AdMatch(hit.Rule.Raw, hit.Rule.Redirect ?? redirectOnly?.Rule.Redirect, hit.List)
+            : null;
+    }
+
+    private bool IsPageExempt(AdRequest request)
+        => request.PageHost.Length > 0 && GetHideFlags(request.PageHost).IndexOfAny(new[] { 'd', 'u' }) >= 0;
+
+    private IEnumerable<NetRule> Candidates(AdRequest request)
+    {
+        foreach (var key in AdPattern.KeysOf(request.LowerUrl))
+            foreach (var rule in Bucket(AdRuleHash.Fnv1a(key))) yield return rule;
+        foreach (var rule in _netNoToken) yield return rule;
+    }
+
+    private NetRule[] Bucket(ulong key)
+    {
+        if (_buckets.TryGetValue(key, out var known)) return known;
+        if (_netIdx == null || _netDat == null || !IdxFind(_netIdx, key, out long off, out int len))
+            return Array.Empty<NetRule>();
+
+        var rules = ParseRules(ReadLines(_netDat, off, len)).ToArray();
+        if (Interlocked.Add(ref _cachedRules, rules.Length) > CachedRulesCap)
         {
-            if (r.IsException != exceptions) continue;
-            if (redirectOnly && r.Redirect == null) continue;
-            if (!redirectOnly && !exceptions && r.RedirectOnly) continue;
-            if (r.Matches(url, host, docHost, type)) { listName = itemName; return r; }
+            _buckets.Clear();
+            Interlocked.Exchange(ref _cachedRules, rules.Length);
         }
-        return null;
+        _buckets[key] = rules;
+        return rules;
     }
 
     private string? BlockedDomainRule(string host, out string listName)
@@ -245,7 +261,7 @@ public sealed class AdRuleStore : IDisposable
         if (_hideIdx == null || _hideDat == null) return "";
         host = AdRuleHash.NormalizeHost(host);
         var sb = new StringBuilder(3);
-        foreach (var suf in AdRuleHash.Suffixes(host))
+        foreach (var suf in AdRuleHash.Scopes(host))
             if (IdxFind(_hideIdx, AdRuleHash.Fnv1a(suf), out long off, out int len))
                 foreach (var f in ReadLines(_hideDat, off, len))
                 {
@@ -257,18 +273,36 @@ public sealed class AdRuleStore : IDisposable
         return sb.ToString();
     }
 
-    public (string generic, string specific) GetHidingCssSplit(string host)
+    public (bool Generic, string Specific) GetHidingCss(string host)
     {
         host = AdRuleHash.NormalizeHost(host);
-
         var flags = GetHideFlags(host);
-        if (flags.Contains('e')) return ("", "");
-        var genericPart = flags.Contains('g') ? "" : _genericCss;
-        if (_cosIdx == null || _cosDat == null || flags.Contains('s')) return (genericPart, "");
+        if (flags.IndexOfAny(new[] { 'd', 'e' }) >= 0) return (false, "");
+        var specific = flags.Contains('s')
+            ? ""
+            : BuildSpecificCss(CollectRespectingExclusions(_cosIdx, _cosDat, host));
+        return (_genericCss.Length > 0 && !flags.Contains('g'), specific);
+    }
 
-        var specific = CollectRespectingExclusions(_cosIdx, _cosDat, host);
-        if (specific.Count == 0) return (genericPart, "");
-        return (genericPart, BuildSpecificCss(specific));
+    public bool HasOwnGenericCss(string host)
+        => ExcludedSelectors(host).Any(s => _genericCss.Contains(s, StringComparison.Ordinal));
+
+    public string GenericCssFor(string host)
+    {
+        var excluded = ExcludedSelectors(host);
+        if (excluded.Count == 0 || !File.Exists(P("generic.txt"))) return _genericCss;
+        return AdRuleCompiler.BuildCss(File.ReadLines(P("generic.txt")).Where(s => !excluded.Contains(s)).ToList());
+    }
+
+    private HashSet<string> ExcludedSelectors(string host)
+    {
+        var excluded = new HashSet<string>(StringComparer.Ordinal);
+        if (_cosIdx == null || _cosDat == null) return excluded;
+        foreach (var scope in AdRuleHash.Scopes(AdRuleHash.NormalizeHost(host)))
+            if (IdxFind(_cosIdx, AdRuleHash.Fnv1a(scope), out long off, out int len))
+                foreach (var line in ReadLines(_cosDat, off, len))
+                    if (line[0] == AdRuleCompiler.ExcludeMark) excluded.Add(line[1..]);
+        return excluded;
     }
 
     public string GenericCss => _genericCss;
@@ -278,7 +312,7 @@ public sealed class AdRuleStore : IDisposable
         var result = new List<string>();
         if (idx == null || dat == null) return result;
         HashSet<string>? excluded = null;
-        foreach (var suf in AdRuleHash.Suffixes(host))
+        foreach (var suf in AdRuleHash.Scopes(host))
         {
             if (!IdxFind(idx, AdRuleHash.Fnv1a(suf), out long off, out int len)) continue;
             foreach (var line in ReadLines(dat, off, len))
@@ -293,32 +327,11 @@ public sealed class AdRuleStore : IDisposable
         return result;
     }
 
-    public string GetHidingCss(string host)
-    {
-        host = AdRuleHash.NormalizeHost(host);
-
-        var flags = GetHideFlags(host);
-        if (flags.Contains('e')) return "";
-        var genericPart = flags.Contains('g') ? "" : _genericCss;
-        bool skipSpecific = flags.Contains('s');
-
-        if (_cosIdx == null || _cosDat == null || skipSpecific) return genericPart;
-
-        var specific = CollectRespectingExclusions(_cosIdx, _cosDat, host);
-        if (specific.Count == 0) return genericPart;
-        var specificCss = BuildSpecificCss(specific);
-        if (specificCss.Length == 0) return genericPart;
-        var sb = new StringBuilder(genericPart);
-        if (sb.Length > 0) sb.Append('\n');
-        sb.Append(specificCss);
-        return sb.ToString();
-    }
-
     public HashSet<string> GetPermissionExemptions(string host)
     {
         var res = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (_permIdx == null || _permDat == null) return res;
-        foreach (var suf in AdRuleHash.Suffixes(AdRuleHash.NormalizeHost(host)))
+        foreach (var suf in AdRuleHash.Scopes(AdRuleHash.NormalizeHost(host)))
             if (IdxFind(_permIdx, AdRuleHash.Fnv1a(suf), out long off, out int len))
                 foreach (var line in ReadLines(_permDat, off, len)) res.Add(line.Trim());
         return res;
@@ -328,7 +341,7 @@ public sealed class AdRuleStore : IDisposable
     {
         var res = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (_stealthIdx == null || _stealthDat == null) return res;
-        foreach (var suf in AdRuleHash.Suffixes(AdRuleHash.NormalizeHost(host)))
+        foreach (var suf in AdRuleHash.Scopes(AdRuleHash.NormalizeHost(host)))
         {
             if (!IdxFind(_stealthIdx, AdRuleHash.Fnv1a(suf), out long off, out int len)) continue;
             foreach (var line in ReadLines(_stealthDat, off, len))
@@ -343,7 +356,7 @@ public sealed class AdRuleStore : IDisposable
         var res = new List<string>();
         if (_procIdx == null || _procDat == null) return res;
         var flags = GetHideFlags(host);
-        if (flags.Contains('e') || flags.Contains('s')) return res;
+        if (flags.IndexOfAny(new[] { 'd', 'e', 's' }) >= 0) return res;
         foreach (var s in CollectRespectingExclusions(_procIdx, _procDat, AdRuleHash.NormalizeHost(host)))
             if (!res.Contains(s)) res.Add(s);
         return res;
@@ -368,6 +381,7 @@ public sealed class AdRuleStore : IDisposable
     {
         if (_scrIdx == null || _scrDat == null) return new List<string>();
         var res = new List<string>();
+        if (GetHideFlags(host).IndexOfAny(new[] { 'd', 'j' }) >= 0) return res;
         foreach (var s in CollectRespectingExclusions(_scrIdx, _scrDat, AdRuleHash.NormalizeHost(host)))
             if (!res.Contains(s)) res.Add(s);
         return res;
@@ -390,19 +404,83 @@ public sealed class AdRuleStore : IDisposable
         return res;
     }
 
-    public List<AdReplaceRule> GetReplaceRules(string url, string host, string? docHost,
-                                                       AdResourceType type)
+    public List<AdReplaceRule> GetReplaceRules(AdRequest request)
     {
         var res = new List<AdReplaceRule>();
         if (_replace.Count == 0) return res;
         bool excluded = false;
+        if (IsPageExempt(request)) return res;
         foreach (var r in _replace)
         {
-            if (!r.Matcher.Matches(url, host, docHost, type)) continue;
+            if (!r.Matcher.Matches(request)) continue;
             if (r.IsException) { excluded = true; break; }
             res.Add(r);
         }
         return excluded ? new List<AdReplaceRule>() : res;
+    }
+
+    private List<AdParamRule> ParseParamRules(IEnumerable<string> lines)
+    {
+        var rules = new List<AdParamRule>();
+        foreach (var line in lines)
+            if (AdParamRule.Parse(SplitSourcePrefix(line).rule) is { } rule) rules.Add(rule);
+        return rules;
+    }
+
+    private AdParamRule[] ParamRulesNamed(string name)
+    {
+        if (_paramIdx == null || _paramDat == null || name.Length == 0) return Array.Empty<AdParamRule>();
+        ulong key = AdRuleHash.Fnv1a(name);
+        if (_paramBuckets.TryGetValue(key, out var known)) return known;
+        if (!IdxFind(_paramIdx, key, out long off, out int len)) return Array.Empty<AdParamRule>();
+        return _paramBuckets[key] = ParseParamRules(ReadLines(_paramDat, off, len)).ToArray();
+    }
+
+    public AdCleanedAddress? CleanAddress(AdRequest request, string target)
+    {
+        int mark = target.IndexOf('?');
+        if (mark < 0 || mark == target.Length - 1 || IsPageExempt(request)) return null;
+        int end = target.IndexOf('#', mark);
+        if (end < 0) end = target.Length;
+
+        var others = _paramOther.FindAll(rule => rule.Matches(request));
+        if (others.Exists(rule => rule.IsException && rule.CoversEverything)) return null;
+
+        var kept = new List<string>();
+        var removed = new List<string>();
+        foreach (var pair in target[(mark + 1)..end].Split('&'))
+        {
+            int eq = pair.IndexOf('=');
+            var name = eq < 0 ? pair : pair[..eq];
+            if (pair.Length > 0 && IsTracking(request, others, name, pair)) removed.Add(name);
+            else kept.Add(pair);
+        }
+        if (removed.Count == 0) return null;
+
+        var query = kept.TrueForAll(pair => pair.Length == 0) ? "" : "?" + string.Join('&', kept);
+        return new AdCleanedAddress(target[..mark] + query + target[end..], removed);
+    }
+
+    private bool IsTracking(AdRequest request, List<AdParamRule> others, string name, string pair)
+    {
+        bool cleanable = request.Method is null or "GET" or "HEAD";
+        bool tracking = AdPrivacy.IsTrackingParam(name);
+        foreach (var rule in ParamRulesNamed(name))
+        {
+            if (!rule.Covers(name, pair) || !rule.Matches(request)) continue;
+            if (rule.IsException) return false;
+            tracking |= cleanable;
+        }
+        if (others.Count == 0) return tracking;
+
+        var decoded = pair.Length == name.Length ? pair + "=" : name + "=" + Uri.UnescapeDataString(pair[(name.Length + 1)..]);
+        foreach (var rule in others)
+        {
+            if (!rule.Covers(name, decoded)) continue;
+            if (rule.IsException) return false;
+            tracking |= cleanable;
+        }
+        return tracking;
     }
 
     public string ListNameAt(int nr) =>
@@ -415,15 +493,6 @@ public sealed class AdRuleStore : IDisposable
         return int.TryParse(textLine[..i], out var nr)
             ? (textLine[(i + 1)..], ListNameAt(nr))
             : (textLine[(i + 1)..], "");
-    }
-
-    private AdFilterRule? GetRule(string raw)
-    {
-        if (_ruleCache.TryGetValue(raw, out var r)) return r;
-        if (_ruleCache.Count > RuleCacheCap) _ruleCache.Clear();
-        var parsed = AdFilterRule.Parse(raw);
-        _ruleCache[raw] = parsed;
-        return parsed;
     }
 
     private static int SortedIndexOf(AdMmap m, ulong key)
@@ -486,20 +555,6 @@ public sealed class AdRuleStore : IDisposable
         if (start < bytes.Length) yield return Encoding.UTF8.GetString(bytes, start, bytes.Length - start);
     }
 
-    internal static IEnumerable<string> Tokenize(string url)
-    {
-        var lower = url.ToLowerInvariant();
-        int i = 0, n = lower.Length;
-        while (i < n)
-        {
-            if (!char.IsLetterOrDigit(lower[i])) { i++; continue; }
-            int j = i;
-            while (j < n && char.IsLetterOrDigit(lower[j])) j++;
-            if (j - i >= 3) yield return lower[i..j];
-            i = j;
-        }
-    }
-
     public static int StoredFormatVersion(string dir)
     {
         try
@@ -540,6 +595,8 @@ public sealed class AdRuleStore : IDisposable
                     case "replace": s.ReplaceRules = v; break;
                     case "stealth": s.StealthExceptions = v; break;
                     case "proc": s.Procedural = v; break;
+                    case "badfilter": s.Badfiltered = v; break;
+                    case "param": s.ParamRules = v; break;
                     case "skip": s.ScriptletSkipped = v; break;
                 }
             }
@@ -552,7 +609,7 @@ public sealed class AdRuleStore : IDisposable
     private long DirSize()
     {
         long total = 0;
-        foreach (var f in new[] { "block.bin", "blockdns.bin", "blockhttp.bin", "allow.bin", "net.idx", "net.dat", "cos.idx", "cos.dat", "scr.idx", "scr.dat", "hide.idx", "hide.dat", "generic.css", "netnotoken.txt" })
+        foreach (var f in new[] { "block.bin", "blockdns.bin", "blockhttp.bin", "allow.bin", "net.idx", "net.dat", "cos.idx", "cos.dat", "scr.idx", "scr.dat", "hide.idx", "hide.dat", "generic.css", "generic.txt", "netnotoken.txt", "param.idx", "param.dat", "param.txt" })
             if (File.Exists(P(f))) total += new FileInfo(P(f)).Length;
         return total;
     }
@@ -563,6 +620,7 @@ public sealed class AdRuleStore : IDisposable
         _stealthIdx?.Dispose(); _stealthDat?.Dispose(); _stealthIdx = null; _stealthDat = null;
         _permIdx?.Dispose(); _permDat?.Dispose(); _permIdx = null; _permDat = null;
         _procIdx?.Dispose(); _procDat?.Dispose(); _procIdx = null; _procDat = null;
+        _paramIdx?.Dispose(); _paramDat?.Dispose(); _paramIdx = null; _paramDat = null;
         _blockSrc?.Dispose(); _blockDnsSrc?.Dispose(); _blockHttpSrc?.Dispose();
         _blockSrc = null; _blockDnsSrc = null; _blockHttpSrc = null;
         _netIdx?.Dispose(); _netDat?.Dispose();

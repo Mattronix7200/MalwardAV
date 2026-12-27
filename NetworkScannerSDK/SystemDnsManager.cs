@@ -324,9 +324,13 @@ public sealed class SystemDnsManager : IDisposable
                     Log.Info("DnsMgr", $"{nif.Name} points at 127.0.0.1 and a resolver is listening there — leaving it alone.");
                     continue;
                 }
-                Log.Warn("DnsMgr", $"{nif.Name} has static DNS 127.0.0.1 but nothing listens on 127.0.0.1:53 — resetting to automatic (DHCP).");
-                var ok = await RunPsAsync(ResetCommand(nif.Name), ct);
-                if (ok) { fixedCount++; Log.Info("DnsMgr", $"DNS {nif.Name} -> automatic (DHCP)"); }
+                var working = HasStaticIpv4(nif.Id)
+                    ? await FindServersForStaticAddressAsync(nif, ct)
+                    : Array.Empty<string>();
+                string target = working.Length > 0 ? string.Join(",", working) : "automatic (DHCP)";
+                Log.Warn("DnsMgr", $"{nif.Name} has static DNS 127.0.0.1 but nothing listens on 127.0.0.1:53 — resetting to {target}.");
+                var ok = await RunPsAsync(working.Length > 0 ? SetCommand(nif.Name, working) : ResetCommand(nif.Name), ct);
+                if (ok) { fixedCount++; Log.Info("DnsMgr", $"DNS {nif.Name} -> {target}"); }
                 else    { Log.Warn("DnsMgr", $"Failed to reset DNS on {nif.Name}"); }
             }
         }
@@ -456,15 +460,22 @@ public sealed class SystemDnsManager : IDisposable
                 var v4 = (s.DnsIpv4 ?? Array.Empty<string>()).Where(a => !IsLoopbackLiteral(a)).ToArray();
                 var v6 = (s.DnsIpv6 ?? Array.Empty<string>()).Where(a => !IsLoopbackLiteral(a)).ToArray();
 
+                bool automatic = s.Dhcp || v4.Length == 0;
+                if (automatic && HasStaticIpv4(cur.Id))
+                {
+                    var working = await FindServersForStaticAddressAsync(cur, ct);
+                    if (working.Length > 0) { v4 = working; automatic = false; }
+                }
+
                 bool ok;
                 string how;
-                if (TrySetDnsNative(s.Id, s.Dhcp || v4.Length == 0 ? Array.Empty<string>() : v4, v6))
+                if (TrySetDnsNative(s.Id, automatic ? Array.Empty<string>() : v4, v6))
                 {
                     ok = true;
-                    how = (s.Dhcp || v4.Length == 0 ? "automatic (DHCP)" : string.Join(",", v4))
+                    how = (automatic ? "automatic (DHCP)" : string.Join(",", v4))
                           + (v6.Length > 0 ? " + IPv6 " + string.Join(",", v6) : "");
                 }
-                else if (s.Dhcp || v4.Length == 0)
+                else if (automatic)
                 {
                     ok = await RunPsAsync(ResetCommand(alias), ct);
                     how = "automatic (DHCP)";
@@ -482,7 +493,7 @@ public sealed class SystemDnsManager : IDisposable
                 }
 
                 if (!ok && WriteNameServersRegistry(s.Id,
-                        s.Dhcp || v4.Length == 0 ? Array.Empty<string>() : v4, v6))
+                        automatic ? Array.Empty<string>() : v4, v6))
                 {
                     ok = true;
                     how += " (written to the registry; takes effect after the next network restart or reboot)";
@@ -496,6 +507,7 @@ public sealed class SystemDnsManager : IDisposable
             {
                 try { File.Delete(SnapshotPath); } catch { }
                 Log.Info("DnsMgr", $"DNS snapshot restored ({restored} restored, {skipped} left as is, {absent} absent) and deleted.");
+                if (restored > 0) _ = Task.Run(WarnWhenNetworkDnsIsSilentAsync);
             }
             else
             {
@@ -618,6 +630,7 @@ public sealed class SystemDnsManager : IDisposable
                         if (IsLoopbackLiteral(addr)) continue;
                         if (!IPAddress.TryParse(addr, out var ip)) continue;
                         if (ip.AddressFamily != AddressFamily.InterNetwork) continue;
+                        if (IsSubstitute(entry.Id, addr)) continue;
                         return addr;
                     }
                 }
@@ -672,6 +685,147 @@ public sealed class SystemDnsManager : IDisposable
                       .ToArray();
         }
         catch { return Array.Empty<string>(); }
+    }
+
+    private static bool HasStaticIpv4(string? ifaceId)
+    {
+        if (string.IsNullOrEmpty(ifaceId)) return false;
+        try
+        {
+            using var key = Registry.LocalMachine.OpenSubKey(TcpipInterfacesKey + "\\" + ifaceId, writable: false);
+            return key?.GetValue("EnableDHCP") is int dhcp && dhcp == 0
+                   && key.GetValue("IPAddress") is string[] own && own.Any(a => IPAddress.TryParse(a, out _));
+        }
+        catch { return false; }
+    }
+
+    private static readonly string SubstitutePath = Path.Combine(DataDir, "dns-substitute.txt");
+
+    private static bool IsSubstitute(string? ifaceId, string address)
+    {
+        try
+        {
+            return !string.IsNullOrEmpty(ifaceId) && File.Exists(SubstitutePath)
+                && File.ReadAllLines(SubstitutePath).Contains(ifaceId + " " + address, StringComparer.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
+
+    private static void RememberSubstitute(string ifaceId, string address)
+    {
+        try
+        {
+            Directory.CreateDirectory(DataDir);
+            var kept = File.Exists(SubstitutePath)
+                ? File.ReadAllLines(SubstitutePath).Where(l => !l.StartsWith(ifaceId + " ", StringComparison.OrdinalIgnoreCase))
+                : Array.Empty<string>();
+            File.WriteAllLines(SubstitutePath, kept.Append(ifaceId + " " + address).ToArray());
+        }
+        catch (Exception ex) { Log.Debug("DnsMgr", $"Could not record the substitute DNS server: {ex.Message}"); }
+    }
+
+    public static async Task<string[]> FindServersForStaticAddressAsync(NetworkInterface nif, CancellationToken ct)
+    {
+        if (DnsLeakGuard.RulesApplied())
+            try { new DnsLeakGuard().Remove(); } catch { }
+
+        IPInterfaceProperties props;
+        try { props = nif.GetIPProperties(); }
+        catch { return Array.Empty<string>(); }
+
+        var gateways = props.GatewayAddresses.Select(g => g.Address)
+            .Where(a => a.AddressFamily == AddressFamily.InterNetwork && !a.Equals(IPAddress.Any)).Distinct().ToList();
+        if (gateways.Count == 0) return Array.Empty<string>();
+
+        foreach (var gateway in gateways)
+            if (await AnswersDnsAsync(gateway, 2, ct)) return Chosen(gateway.ToString(), "the router answers DNS queries");
+
+        if (HasUsableIpv6Dns(props))
+        {
+            Log.Info("DnsMgr", $"{nif.Name} has a static IPv4 address without a DNS server, but IPv6 DNS is present — leaving it as is.");
+            return Array.Empty<string>();
+        }
+
+        string configured = "";
+        try { configured = NetworkConfig.Load(NetworkConfig.DefaultPath).UpstreamDns ?? ""; } catch { }
+        var publicServers = new[] { configured, "1.1.1.1", "9.9.9.9" }
+            .Where(a => IPAddress.TryParse(a, out var ip) && !IPAddress.IsLoopback(ip)
+                        && ip.AddressFamily == AddressFamily.InterNetwork).Distinct().ToList();
+        foreach (var server in publicServers)
+            if (await AnswersDnsAsync(IPAddress.Parse(server), 2, ct)) return Chosen(server, "the router does not answer DNS queries");
+        return Chosen(publicServers[0], "no server answered, the connection may be down");
+
+        string[] Chosen(string address, string why)
+        {
+            Log.Info("DnsMgr", $"{nif.Name} has a static IPv4 address, so there is no automatic DNS to return to — using {address} ({why}).");
+            RememberSubstitute(nif.Id, address);
+            return new[] { address };
+        }
+    }
+
+    private static bool HasUsableIpv6Dns(IPInterfaceProperties props) =>
+        props.DnsAddresses.Any(a => a.AddressFamily == AddressFamily.InterNetworkV6
+                                    && !a.IsIPv6SiteLocal && !IPAddress.IsLoopback(a));
+
+    public static async Task<bool> AnswersDnsAsync(IPAddress server, int attempts, CancellationToken ct)
+    {
+        for (int i = 0; i < attempts; i++)
+        {
+            try
+            {
+                using var udp = new UdpClient(server.AddressFamily);
+                udp.Connect(server, 53);
+                ushort id = (ushort)Random.Shared.Next(1, ushort.MaxValue);
+                var query = new List<byte> { (byte)(id >> 8), (byte)id, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0 };
+                foreach (var label in "dns.msftncsi.com".Split('.'))
+                {
+                    query.Add((byte)label.Length);
+                    query.AddRange(System.Text.Encoding.ASCII.GetBytes(label));
+                }
+                query.AddRange(new byte[] { 0, 0, 1, 0, 1 });
+                await udp.SendAsync(query.ToArray(), ct);
+
+                using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                limit.CancelAfter(1500);
+                var reply = (await udp.ReceiveAsync(limit.Token)).Buffer;
+                if (reply.Length >= 12 && reply[0] == query[0] && reply[1] == query[1]
+                    && (reply[2] & 0x80) != 0 && (reply[3] & 0x0F) is 0 or 3) return true;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { return false; }
+            catch { }
+        }
+        return false;
+    }
+
+    private static async Task WarnWhenNetworkDnsIsSilentAsync()
+    {
+        try
+        {
+            await Task.Delay(8000);
+            if (ShieldIsBack()) return;
+            foreach (var nif in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (!IsUserInterface(nif)) continue;
+                var props = nif.GetIPProperties();
+                if (!props.GatewayAddresses.Any(g => g.Address.AddressFamily == AddressFamily.InterNetwork)
+                    || HasUsableIpv6Dns(props)) continue;
+
+                var servers = props.DnsAddresses
+                    .Where(a => a.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(a)).ToList();
+                bool answered = false;
+                foreach (var server in servers)
+                    if (await AnswersDnsAsync(server, 3, CancellationToken.None)) { answered = true; break; }
+                if (answered || ShieldIsBack()) continue;
+
+                Log.Warn("DnsMgr", $"{nif.Name}: the DNS server of this network "
+                                   + $"({(servers.Count > 0 ? string.Join(", ", servers) : "none")}) does not answer. "
+                                   + "The settings are back to what they were before the shield started, so names "
+                                   + "will not resolve until that server works or another one is set on the adapter.");
+            }
+        }
+        catch (Exception ex) { Log.Debug("DnsMgr", $"DNS check after the restore failed: {ex.Message}"); }
+
+        static bool ShieldIsBack() => HasPendingSnapshot() || DnsLeakGuard.RulesApplied();
     }
 
     private static bool IsLoopbackLiteral(string s) =>

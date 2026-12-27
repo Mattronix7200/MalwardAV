@@ -107,10 +107,6 @@ public static class Diagnostics
         return 0;
     }
 
-    // A browser sends many requests down one connection. If a reply leaves the connection a few
-    // bytes out of step, the NEXT reply starts inside the previous body and the browser renders
-    // the remains of a stylesheet as text. A client that sends "Connection: close" can never see
-    // this, which is why every check so far came back clean.
     public static async Task<int> KeepAliveAsync(string url, int port, int requests)
     {
         var pipeline = await BuildAsync(port);
@@ -351,6 +347,7 @@ public static class Diagnostics
             host => dns.HasPathRules(host),
             (host, path) => dns.PathVerdict(host, path));
         proxy.AttachAdBlock(adBlock);
+        proxy.AllowHttp2 = config.Http2Inspection;
 
         var bare = new UrlFilterProxy(new LeafCertCache(rootCa), activity, null,
             (_, _, _, _) => Task.FromResult((false, (string?)null, (string?)null)));
@@ -484,7 +481,6 @@ public static class Diagnostics
         if (scriptBefore != scriptAfter)
             outcome.Faults.Add($"the rewrite changed the <script> balance {scriptBefore} -> {scriptAfter}");
 
-        // Everything the page had must still be there: the rewriter only inserts.
         if (after.Length < before.Length)
             outcome.Faults.Add($"the rewrite lost {before.Length - after.Length} characters");
 
@@ -531,9 +527,6 @@ public static class Diagnostics
         bool chunked = transfer != null
                        && transfer.Contains("chunked", StringComparison.OrdinalIgnoreCase);
 
-        // The framing the headers promise has to be the framing the bytes actually use, or the
-        // browser throws away whatever it cannot line up -- which is how a page loses the tags
-        // around its stylesheet and starts printing CSS as text.
         if (chunked && !LooksChunked(body))
             outcome.Faults.Add("says chunked, body is not framed");
 

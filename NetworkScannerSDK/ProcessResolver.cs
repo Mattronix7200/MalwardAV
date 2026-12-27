@@ -16,6 +16,7 @@ public static class ProcessResolver
 
     private static readonly Dictionary<int, (string Name, DateTime At)> _pidNames = new();
     private static readonly TimeSpan NameTtl = TimeSpan.FromSeconds(5);
+    private static readonly Dictionary<int, (string Path, DateTime At)> _programPaths = new();
     private static readonly object _pidLock = new();
 
     public static int GetUdpProcessId(int localPort)
@@ -71,7 +72,51 @@ public static class ProcessResolver
 
     public static string? ResolveUdpProcess(int localPort) => GetProcessName(GetUdpProcessId(localPort));
 
-    public static string? ResolveTcpProcess(int localPort) => GetProcessName(GetTcpProcessId(localPort));
+    public static string? ResolveTcpProgram(int localPort)
+    {
+        int pid = GetTcpProcessId(localPort);
+        if (pid == 0)
+        {
+            lock (_tcpLock) _tcpCacheTime = DateTime.MinValue;
+            pid = GetTcpProcessId(localPort);
+        }
+        return pid <= 4 ? null : GetProgramPath(pid);
+    }
+
+    private static string? GetProgramPath(int pid)
+    {
+        lock (_pidLock)
+            if (_programPaths.TryGetValue(pid, out var known) && DateTime.UtcNow - known.At < NameTtl)
+                return known.Path;
+
+        string? path = null;
+        IntPtr process = OpenProcess(QueryLimitedInformation, false, pid);
+        if (process != IntPtr.Zero)
+        {
+            var buffer = new System.Text.StringBuilder(1024);
+            int size = buffer.Capacity;
+            if (QueryFullProcessImageName(process, 0, buffer, ref size)) path = buffer.ToString();
+            CloseHandle(process);
+        }
+        lock (_pidLock)
+        {
+            if (_programPaths.Count > 512) _programPaths.Clear();
+            if (path != null) _programPaths[pid] = (path, DateTime.UtcNow);
+        }
+        return path;
+    }
+
+    private const uint QueryLimitedInformation = 0x1000;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool QueryFullProcessImageName(IntPtr process, uint flags,
+        System.Text.StringBuilder path, ref int size);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool CloseHandle(IntPtr handle);
 
     private const int AF_INET = 2;
     private const int UDP_TABLE_OWNER_PID = 1;

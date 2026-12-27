@@ -2,11 +2,10 @@ using System.Text;
 
 namespace Malward.NetworkScanner;
 
-// Mirrors to disk exactly what the proxy hands the browser, byte for byte, after everything the
-// pipeline did to it. A synthetic client proves what the engine produces for a synthetic request;
-// only this shows what a real browser was actually given.
 public sealed class CaptureStream : Stream
 {
+    private static int _sequence;
+
     private readonly Stream _inner;
     private readonly FileStream? _sink;
     private readonly FileStream? _asked;
@@ -19,7 +18,7 @@ public sealed class CaptureStream : Stream
             Directory.CreateDirectory(directory);
             var name = host;
             foreach (var bad in Path.GetInvalidFileNameChars()) name = name.Replace(bad, '_');
-            var stamp = DateTime.Now.ToString("HHmmss_fff");
+            var stamp = $"{DateTime.Now:HHmmss_fff}_{Interlocked.Increment(ref _sequence)}";
             _sink = File.Create(Path.Combine(directory, $"{name}.{stamp}.reply.bin"));
             _asked = File.Create(Path.Combine(directory, $"{name}.{stamp}.request.bin"));
         }

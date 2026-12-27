@@ -4,6 +4,7 @@ using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Text;
 using Malward.NetworkScanner.AdBlock;
+using Malward.NetworkScanner.Http2;
 
 namespace Malward.NetworkScanner;
 
@@ -18,11 +19,12 @@ public sealed class UrlFilterProxy : IDisposable
     private readonly Func<string, string?, bool, CancellationToken, Task<(bool Blocked, string? Detection, string? Source)>> _verdict;
     private readonly Func<string, string?, (bool Blocked, string? Detection, string? Source)> _pathVerdict;
 
-    // When set, every inspected session writes what the browser was given to this directory.
     public static string? CaptureDirectory;
     private readonly Func<string, bool> _hasPathRules;
+    private readonly Func<string, CancellationToken, Task<(bool Blocked, string? Detection, string? Source)>>? _pageVerdict;
     private AdBlockService? _adBlock;
-    private AdHttpInspector? _inspector;
+    private readonly Func<string, CancellationToken, Task<IPAddress[]>> _resolveUnfiltered;
+    private AdHttpInspector _inspector;
 
     private TcpListener? _listener;
     private CancellationTokenSource? _cts;
@@ -30,24 +32,32 @@ public sealed class UrlFilterProxy : IDisposable
 
     public int ActivePort => _activePort;
     public bool IsRunning => _listener != null;
+    public bool AllowHttp2 { get; set; } = true;
+    public bool FilterWebSockets { get; set; } = true;
+    public ProgramFilter Programs { get; set; } = new(ProgramFilter.AllExcept, null);
 
     public UrlFilterProxy(LeafCertCache leaves, ActivityReporter activity, BlockPageServer? blockPage,
         Func<string, string?, bool, CancellationToken, Task<(bool Blocked, string? Detection, string? Source)>> verdict,
         Func<string, bool>? hasPathRules = null,
-        Func<string, string?, (bool Blocked, string? Detection, string? Source)>? pathVerdict = null)
+        Func<string, string?, (bool Blocked, string? Detection, string? Source)>? pathVerdict = null,
+        Func<string, CancellationToken, Task<IPAddress[]>>? resolveUnfiltered = null,
+        Func<string, CancellationToken, Task<(bool Blocked, string? Detection, string? Source)>>? pageVerdict = null)
     {
+        _pageVerdict = pageVerdict;
         _leaves = leaves;
         _activity = activity;
         _blockPage = blockPage;
         _verdict = verdict;
         _hasPathRules = hasPathRules ?? (_ => false);
         _pathVerdict = pathVerdict ?? ((_, _) => (false, null, null));
+        _resolveUnfiltered = resolveUnfiltered ?? ((host, ct) => Dns.GetHostAddressesAsync(host, ct));
+        _inspector = new AdHttpInspector(null, ReportAd, GuardPathAsync, NotePageInspected, NoteAddressCleaned);
     }
 
     public void AttachAdBlock(AdBlockService? adBlock)
     {
         _adBlock = adBlock;
-        _inspector = adBlock == null ? null : new AdHttpInspector(adBlock, ReportAd, GuardPathAsync, NotePageInspected);
+        _inspector = new AdHttpInspector(adBlock, ReportAd, GuardPathAsync, NotePageInspected, NoteAddressCleaned);
     }
 
     public bool Start(int port = DefaultPort)
@@ -63,7 +73,9 @@ public sealed class UrlFilterProxy : IDisposable
 
         _cts = new CancellationTokenSource();
         _ = AcceptLoop(_cts.Token);
-        Log.Info("HttpFilter", $"Address filter active on 127.0.0.1:{_activePort}");
+        Log.Info("HttpFilter", $"Address filter active on 127.0.0.1:{_activePort} "
+                               + $"(HTTP/2 inspection {(AllowHttp2 ? "on" : "off")}, "
+                               + $"WebSocket rules {(FilterWebSockets ? "on" : "off")}, {Programs})");
         return true;
     }
 
@@ -141,29 +153,45 @@ public sealed class UrlFilterProxy : IDisposable
             var head = await reader.ReadHeadAsync(ct);
             if (string.IsNullOrEmpty(head)) return;
 
-            int firstBreak = head.IndexOf("\r\n", StringComparison.Ordinal);
-            var firstLine = firstBreak < 0 ? head.Trim() : head[..firstBreak];
-            var headers = firstBreak < 0 ? "" : head[(firstBreak + 2)..];
-
-            var parts = firstLine.Split(' ');
+            var parts = SplitHead(head).FirstLine.Split(' ');
             if (parts.Length < 3) return;
 
+            string? program = null;
+            try { program = ProcessResolver.ResolveTcpProgram(((IPEndPoint)client.Client.RemoteEndPoint!).Port); }
+            catch (Exception ex) { Log.Debug("HttpFilter", $"program lookup: {ex.Message}"); }
+
             if (parts[0].Equals("CONNECT", StringComparison.OrdinalIgnoreCase))
-                await HandleConnect(stream, parts[1], ct);
-            else
-                await HandlePlain(stream, reader, head, firstLine, parts[1], headers, ct);
+            {
+                await HandleConnect(stream, parts[1], program, ct);
+                return;
+            }
+
+            string? next = head;
+            while (next != null) next = await RelayPlainAsync(stream, reader, next, program, ct);
         }
         catch (Exception ex) { Log.Debug("HttpFilter", $"client error: {ex.Message}"); }
         finally { try { client.Close(); } catch { } }
     }
 
-    private async Task HandleConnect(NetworkStream stream, string target, CancellationToken ct)
+    private static (string FirstLine, string Headers) SplitHead(string head)
     {
-        var hostPort = target.Split(':', 2);
-        string host = hostPort[0];
-        int port = hostPort.Length == 2 && int.TryParse(hostPort[1], out var p) ? p : 443;
+        int firstBreak = head.IndexOf("\r\n", StringComparison.Ordinal);
+        return firstBreak < 0 ? (head.Trim(), "") : (head[..firstBreak], head[(firstBreak + 2)..]);
+    }
 
-        if (_inspector != null
+    public static (string Host, int Port) SplitAuthority(string authority, int defaultPort)
+    {
+        int colon = authority.LastIndexOf(':');
+        return colon > 0 && int.TryParse(authority[(colon + 1)..], out int port)
+            ? (authority[..colon], port)
+            : (authority, defaultPort);
+    }
+
+    private async Task HandleConnect(NetworkStream stream, string target, string? program, CancellationToken ct)
+    {
+        var (host, port) = SplitAuthority(target, 443);
+
+        if (_adBlock != null
             && host.Equals(AdPageRewriter.GenericCssHost, StringComparison.OrdinalIgnoreCase))
         {
             await stream.WriteAsync(Established, ct);
@@ -171,8 +199,9 @@ public sealed class UrlFilterProxy : IDisposable
             return;
         }
 
+        bool filtered = Programs.Filters(program);
         bool pathRules = _hasPathRules(host);
-        bool willInspect = port == 443 && _inspector != null && !RecentlyFailed(host)
+        bool willInspect = filtered && !RecentlyFailed(host)
                            && (_adBlock?.ShouldInspect(host) == true
                                || (pathRules && _adBlock?.CanInspectForThreats(host) == true));
 
@@ -182,14 +211,14 @@ public sealed class UrlFilterProxy : IDisposable
             await stream.WriteAsync(Established, ct);
             if (willInspect)
             {
-                await InspectTlsAsync(stream, host, port, ct);
+                await InspectAsync(stream, host, port, program, ct);
                 return;
             }
-            await TunnelAsync(stream, host, port, ct);
+            await TunnelAsync(stream, host, port, ct, filtered);
             return;
         }
 
-        Report(host, detection, source);
+        Report(host, detection, source, program);
 
         var leaf = _leaves.GetOrCreate(host);
         if (leaf == null)
@@ -223,41 +252,54 @@ public sealed class UrlFilterProxy : IDisposable
         finally { try { ssl?.Dispose(); } catch { } }
     }
 
-    private async Task HandlePlain(NetworkStream stream, AdHttpReader reader, string head,
-                                   string firstLine, string target, string headers,
-                                   CancellationToken ct)
+    private async Task<string?> RelayPlainAsync(NetworkStream stream, AdHttpReader reader, string head,
+                                                string? program, CancellationToken ct)
     {
-        string host = HostOf(target, headers);
-        if (host.Length == 0) return;
+        var (firstLine, headers) = SplitHead(head);
+        var parts = firstLine.Split(' ');
+        if (parts.Length < 3) return null;
 
-        var (blocked, detection, source) = await _verdict(host, PathOf(target), false, ct);
+        var (host, port) = SplitAuthority(HostOf(parts[1], headers), 80);
+        if (host.Length == 0) return null;
+
+        var (blocked, detection, source) = await _verdict(host, PathOf(parts[1]), false, ct);
         if (blocked)
         {
-            Report(host, detection, source);
+            Report(host, detection, source, program);
             await WriteBlockResponseAsync(stream, host, detection, source, firstLine, headers, ct);
-            return;
+            return null;
         }
 
-        int port = 80;
-        var colon = host.LastIndexOf(':');
-        if (colon > 0 && int.TryParse(host[(colon + 1)..], out var custom)) { port = custom; host = host[..colon]; }
+        bool filtered = Programs.Filters(program);
+        using var upstream = await ConnectAsync(host, port, filtered, ct);
+        if (upstream == null) return null;
 
-        using var upstream = new TcpClient { NoDelay = true };
-        try { await upstream.ConnectAsync(host, port, ct); }
-        catch (Exception ex) { Log.Debug("HttpFilter", $"upstream {host}:{port}: {ex.Message}"); return; }
-
-        var upstreamStream = upstream.GetStream();
-
-        if (_inspector != null && _adBlock?.ShouldInspect(host) == true)
+        var session = new AdSession
         {
-            try { await _inspector.RunAsync(stream, upstreamStream, host, secure: false, ct, head); }
-            catch (Exception ex) { Log.Debug("HttpFilter", $"inspection of {host}: {ex.Message}"); }
-            return;
-        }
+            Host = host,
+            Port = port,
+            ViaPlainProxy = true,
+            FilterContent = filtered && _adBlock?.ShouldInspect(host) == true,
+            FilterWebSockets = FilterWebSockets,
+            ProgramPath = program,
+        };
+        return await _inspector.RunAsync(reader, stream, upstream.GetStream(), session, ct, head);
+    }
 
-        await upstreamStream.WriteAsync(Encoding.ASCII.GetBytes(head), ct);
-        await reader.DrainBufferedAsync(upstreamStream, ct);
-        await PumpBothAsync(stream, upstreamStream, ct);
+    private async Task<TcpClient?> ConnectAsync(string host, int port, bool filtered, CancellationToken ct)
+    {
+        try
+        {
+            var socket = !filtered && _adBlock?.IsBlockedDomainForDns(host, out _) == true
+                ? await UpstreamConnector.ConnectAsync(await _resolveUnfiltered(host, ct), port, ct)
+                : await UpstreamConnector.ConnectAsync(host, port, ct);
+            return new TcpClient { Client = socket };
+        }
+        catch (Exception ex)
+        {
+            Log.Debug("HttpFilter", $"connection to {host}:{port}: {ex.Message}");
+            return null;
+        }
     }
 
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTime>
@@ -266,9 +308,16 @@ public sealed class UrlFilterProxy : IDisposable
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, int>
         HandshakeRefusals = new(StringComparer.OrdinalIgnoreCase);
 
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, int>
+        OutboundFailures = new(StringComparer.OrdinalIgnoreCase);
+
     private static readonly TimeSpan InspectionCooldown = TimeSpan.FromMinutes(10);
 
-    private const int RefusalsBeforeBackingOff = 3;
+    private const int RefusalPoints = 3;
+    private const int PointsBeforeBackingOff = 9;
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTime>
+        AcceptedHosts = new(StringComparer.OrdinalIgnoreCase);
 
     private static string PathOf(string target)
     {
@@ -299,22 +348,33 @@ public sealed class UrlFilterProxy : IDisposable
 
     private static void NoteHandshakeAccepted(string host)
     {
+        if (AcceptedHosts.Count > 4000) AcceptedHosts.Clear();
+        AcceptedHosts[host] = DateTime.UtcNow;
         HandshakeRefusals.TryRemove(host, out _);
+        InspectionFailures.TryRemove(host, out _);
     }
 
-    private static void NoteHandshakeRefused(string host, string reason)
+    private static void NoteHandshakeRefused(string host, Exception error)
     {
-        if (HandshakeRefusals.Count > 4000) HandshakeRefusals.Clear();
-        int n = HandshakeRefusals.AddOrUpdate(host, 1, (_, prev) => prev + 1);
-
-        if (n < RefusalsBeforeBackingOff)
+        string reason = ErrorText.English(error);
+        if (AcceptedHosts.TryGetValue(host, out var when) && DateTime.UtcNow - when < InspectionCooldown)
         {
-            Log.Debug("HttpFilter", $"{host}: client rejected our certificate ({reason}), "
-                                  + $"attempt {n} of {RefusalsBeforeBackingOff}.");
+            Log.Debug("HttpFilter", $"{host}: spare connection closed by the client ({reason}).");
             return;
         }
 
+        if (HandshakeRefusals.Count > 4000) HandshakeRefusals.Clear();
+        int step = error is AuthenticationException ? RefusalPoints : 1;
+        int points = HandshakeRefusals.AddOrUpdate(host, step, (_, prev) => prev + step);
+        if (points < PointsBeforeBackingOff)
+        {
+            Log.Debug("HttpFilter", $"{host}: handshake not finished ({reason}), {points} of {PointsBeforeBackingOff} points.");
+            return;
+        }
+
+        bool known = InspectionFailures.ContainsKey(host);
         NoteInspectionFailure(host);
+        if (known) return;
         Log.Info("HttpFilter", $"{host} will not accept the Malward certificate ({reason}) — "
                              + $"content filtering is off for this site for "
                              + $"{InspectionCooldown.TotalMinutes:F0} min. Address and DNS blocking "
@@ -340,60 +400,98 @@ public sealed class UrlFilterProxy : IDisposable
                 ApplicationProtocols = new List<SslApplicationProtocol> { SslApplicationProtocol.Http11 },
             }, ct);
 
-            await _inspector!.ServeGenericCssAsync(ssl, ct);
+            await _inspector.ServeGenericCssAsync(ssl, ct);
         }
         catch (Exception ex) { Log.Debug("HttpFilter", $"generic stylesheet: {ex.Message}"); }
         finally { try { ssl?.Dispose(); } catch { } }
     }
 
-    private async Task InspectTlsAsync(NetworkStream client, string host, int port,
-                                       CancellationToken ct)
+    private async Task InspectAsync(NetworkStream client, string host, int port, string? program, CancellationToken ct)
     {
         var leaf = _leaves.GetOrCreate(host);
         if (leaf == null) { await TunnelAsync(client, host, port, ct); return; }
 
-        TcpClient? upstream = null;
+        PrefixedStream? browser;
+        Opening opening;
+        bool offersHttp2;
+        using (var patience = CancellationTokenSource.CreateLinkedTokenSource(ct))
+        {
+            patience.CancelAfter(HelloTimeout);
+            (browser, opening, offersHttp2) = await ClientHello.PeekAsync(client, patience.Token);
+        }
+        if (browser == null) return;
+
+        var session = new AdSession
+        {
+            Host = host,
+            Port = port,
+            Secure = opening == Opening.Tls,
+            FilterContent = _adBlock?.ShouldInspect(host) == true,
+            FilterWebSockets = FilterWebSockets,
+            ProgramPath = program,
+        };
+
+        if (opening == Opening.Http)
+        {
+            using var plain = await ConnectAsync(host, port, filtered: true, ct);
+            if (plain != null)
+                await _inspector.RunAsync(new AdHttpReader(browser), browser, plain.GetStream(), session, ct);
+            return;
+        }
+        if (opening != Opening.Tls) { await TunnelAsync(browser, host, port, ct); return; }
+
+        bool wantHttp2 = AllowHttp2 && offersHttp2 && !Http2RecentlyFailed(host);
+
+        var upstream = await ConnectAsync(host, port, filtered: true, ct);
+        if (upstream == null) return;
+
         SslStream? outer = null;
         try
         {
-            upstream = new TcpClient { NoDelay = true };
-            await upstream.ConnectAsync(host, port, ct);
-
             outer = new SslStream(upstream.GetStream(), leaveInnerStreamOpen: false);
             await outer.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
             {
                 TargetHost = host,
                 EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
-                ApplicationProtocols = new List<SslApplicationProtocol> { SslApplicationProtocol.Http11 },
+                ApplicationProtocols = wantHttp2
+                    ? new List<SslApplicationProtocol> { SslApplicationProtocol.Http2, SslApplicationProtocol.Http11 }
+                    : new List<SslApplicationProtocol> { SslApplicationProtocol.Http11 },
             }, ct);
         }
         catch (Exception ex)
         {
             try { outer?.Dispose(); } catch { }
-            try { upstream?.Dispose(); } catch { }
-            NoteInspectionFailure(host);
+            try { upstream.Dispose(); } catch { }
+            if (ex is AuthenticationException || OutboundFailures.AddOrUpdate(host, 1, (_, prev) => prev + 1) >= 2)
+                NoteInspectionFailure(host);
             Log.Debug("HttpFilter",
                 $"{host} refused inspection ({ex.Message}) — falling back to a plain tunnel.");
-            await TunnelAsync(client, host, port, ct);
+            await TunnelAsync(browser, host, port, ct);
             return;
         }
+
+        OutboundFailures.TryRemove(host, out _);
+        bool useHttp2 = outer.NegotiatedApplicationProtocol == SslApplicationProtocol.Http2;
 
         SslStream? inner = null;
         try
         {
-            inner = new SslStream(client, leaveInnerStreamOpen: true);
+            inner = new SslStream(browser, leaveInnerStreamOpen: true);
             await inner.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
             {
                 ServerCertificate = leaf,
                 ClientCertificateRequired = false,
                 EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
                 AllowRenegotiation = false,
-                ApplicationProtocols = new List<SslApplicationProtocol> { SslApplicationProtocol.Http11 },
+                ApplicationProtocols = new List<SslApplicationProtocol>
+                {
+                    useHttp2 ? SslApplicationProtocol.Http2 : SslApplicationProtocol.Http11,
+                },
             }, ct);
         }
         catch (Exception ex)
         {
-            NoteHandshakeRefused(host, ErrorText.English(ex));
+            NoteHandshakeRefused(host, ex);
             try { inner?.Dispose(); } catch { }
             try { outer.Dispose(); } catch { }
             try { upstream.Dispose(); } catch { }
@@ -402,13 +500,26 @@ public sealed class UrlFilterProxy : IDisposable
 
         NoteHandshakeAccepted(host);
 
+        if (useHttp2)
+        {
+            try { await RunHttp2Async(inner, outer, session, ct); }
+            catch (Exception ex) { Log.Debug("HttpFilter", $"HTTP/2 session with {host} ended: {ex.Message}"); }
+            finally
+            {
+                try { inner.Dispose(); } catch { }
+                try { outer.Dispose(); } catch { }
+                try { upstream.Dispose(); } catch { }
+            }
+            return;
+        }
+
         Stream toClient = CaptureDirectory == null
             ? inner
             : new CaptureStream(inner, host, CaptureDirectory);
 
         try
         {
-            await _inspector!.RunAsync(toClient, outer, host, secure: true, ct);
+            await _inspector.RunAsync(new AdHttpReader(toClient), toClient, outer, session, ct);
         }
         catch (Exception ex)
         {
@@ -423,35 +534,96 @@ public sealed class UrlFilterProxy : IDisposable
         }
     }
 
-    private async Task<bool> GuardPathAsync(string host, string? path, string head,
+    private async Task RunHttp2Async(SslStream inner, SslStream outer, AdSession connection, CancellationToken ct)
+    {
+        string host = connection.Host;
+        using var upstream = new Http2Upstream(outer, host, connection.Port);
+        var session = new Http2Session(inner, host);
+
+        await session.RunAsync(async (stream, token) =>
+        {
+            await using var exchange = upstream.Open(token);
+            Stream toClient = CaptureDirectory == null
+                ? stream
+                : new CaptureStream(stream, host, CaptureDirectory);
+            try
+            {
+                await _inspector.RunAsync(new AdHttpReader(toClient), toClient, exchange, connection, token);
+            }
+            finally
+            {
+                if (!ReferenceEquals(toClient, stream)) toClient.Dispose();
+                if (upstream.FailedWithoutAnswer)
+                {
+                    if (stream.IsRepeatable) stream.FailureCode = Http2Error.RefusedStream;
+                    NoteHttp2Failure(host);
+                    await session.GoAwayAsync(Http2Error.None);
+                }
+            }
+        }, ct);
+
+        Log.Debug("HttpFilter", $"HTTP/2 session with {host}: {session.Requests} requests");
+    }
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, long>
+        Http2Failures = new(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly TimeSpan HelloTimeout = TimeSpan.FromSeconds(30);
+
+    private static bool Http2RecentlyFailed(string host)
+    {
+        if (!Http2Failures.TryGetValue(host, out long when)) return false;
+        if (Environment.TickCount64 - when < InspectionCooldown.TotalMilliseconds) return true;
+        Http2Failures.TryRemove(host, out _);
+        return false;
+    }
+
+    private static void NoteHttp2Failure(string host)
+    {
+        if (Http2Failures.Count > 4000) Http2Failures.Clear();
+        Http2Failures[host] = Environment.TickCount64;
+        Log.Info("HttpFilter", $"{host}: HTTP/2 to the server failed — using HTTP/1.1 for this site for "
+                             + $"{InspectionCooldown.TotalMinutes:F0} min.");
+    }
+
+    private static bool OpensPage(string head)
+    {
+        int at = head.IndexOf("\nSec-Fetch-Dest:", StringComparison.OrdinalIgnoreCase);
+        if (at >= 0) return head.AsSpan(at + 16).TrimStart().StartsWith("document", StringComparison.OrdinalIgnoreCase);
+        at = head.IndexOf("\nAccept:", StringComparison.OrdinalIgnoreCase);
+        return at >= 0 && head.AsSpan(at + 8).TrimStart().StartsWith("text/html", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private async Task<bool> GuardPathAsync(AdSession session, string? path, string head,
                                             Stream client, CancellationToken ct)
     {
-        var (blocked, detection, source) = _pathVerdict(host, path);
+        var (blocked, detection, source) = _pathVerdict(session.Host, path);
+        if (!blocked && _pageVerdict != null && OpensPage(head))
+            (blocked, detection, source) = await _pageVerdict(session.Host, ct);
         if (!blocked) return false;
 
-        Report(host, detection, source);
-        int firstBreak = head.IndexOf("\r\n", StringComparison.Ordinal);
-        var firstLine = firstBreak < 0 ? head.Trim() : head[..firstBreak];
-        var headers = firstBreak < 0 ? "" : head[(firstBreak + 2)..];
-        await WriteBlockResponseAsync(client, host, detection, source, firstLine, headers, ct);
+        Report(session.Host, detection, source, session.ProgramPath);
+        var (firstLine, headers) = SplitHead(head);
+        await WriteBlockResponseAsync(client, session.Host, detection, source, firstLine, headers, ct);
         return true;
     }
 
     private long _adsBlocked;
     private long _pagesInspected;
+    private long _addressesCleaned;
     private DateTime _lastAdSummaryUtc = DateTime.UtcNow;
 
     private static readonly TimeSpan AdSummaryEvery = TimeSpan.FromMinutes(5);
 
-    private void ReportAd(string host, string url, AdBlockVerdict verdict)
+    private void ReportAd(AdSession session, string url, AdBlockVerdict verdict)
     {
         try
         {
-            _activity.ReportBlock(host, detection: verdict.Detection, source: "adblock",
-                                  process: null, list: verdict.List);
+            _activity.ReportBlock(session.Host, detection: verdict.Detection, source: "adblock",
+                                  process: session.ProgramName, list: verdict.List);
         }
         catch { }
-        try { _blockPage?.NoteBlocked(host, verdict.Detection, "adblock"); } catch { }
+        try { _blockPage?.NoteBlocked(session.Host, verdict.Detection, "adblock"); } catch { }
 
         long n = Interlocked.Increment(ref _adsBlocked);
         if (n <= 20)
@@ -464,6 +636,15 @@ public sealed class UrlFilterProxy : IDisposable
 
     public void NotePageInspected() => Interlocked.Increment(ref _pagesInspected);
 
+    private void NoteAddressCleaned(string url, List<string> removed)
+    {
+        long n = Interlocked.Increment(ref _addressesCleaned);
+        var message = $"Tracking parameters removed from {Trim(url.Split('?')[0])}: {Trim(string.Join(", ", removed))}";
+        if (n <= 20) Log.Info("AdBlock", message);
+        else Log.Debug("AdBlock", message);
+        MaybeLogAdSummary();
+    }
+
     private void MaybeLogAdSummary()
     {
         var now = DateTime.UtcNow;
@@ -471,19 +652,17 @@ public sealed class UrlFilterProxy : IDisposable
         _lastAdSummaryUtc = now;
         Log.Info("AdBlock", $"So far this run: {Interlocked.Read(ref _adsBlocked)} requests blocked by "
                           + $"the filter lists, {Interlocked.Read(ref _pagesInspected)} pages rewritten "
-                          + "with hiding rules.");
+                          + $"with hiding rules, {Interlocked.Read(ref _addressesCleaned)} addresses cleaned of "
+                          + "tracking parameters.");
     }
 
     private static string Trim(string s, int max = 140) =>
         string.IsNullOrEmpty(s) ? "-" : (s.Length <= max ? s : s[..max] + "…");
 
-    private async Task TunnelAsync(NetworkStream client, string host, int port, CancellationToken ct)
+    private async Task TunnelAsync(Stream client, string host, int port, CancellationToken ct, bool filtered = true)
     {
-        using var upstream = new TcpClient { NoDelay = true };
-        try { await upstream.ConnectAsync(host, port, ct); }
-        catch (Exception ex) { Log.Debug("HttpFilter", $"tunnel {host}:{port}: {ex.Message}"); return; }
-
-        await PumpBothAsync(client, upstream.GetStream(), ct);
+        using var upstream = await ConnectAsync(host, port, filtered, ct);
+        if (upstream != null) await PumpBothAsync(client, upstream.GetStream(), ct);
     }
 
     private static async Task PumpBothAsync(Stream a, Stream b, CancellationToken ct)
@@ -516,10 +695,11 @@ public sealed class UrlFilterProxy : IDisposable
 
     private static readonly TimeSpan AlertRepeatAfter = TimeSpan.FromMinutes(1);
 
-    private void Report(string host, string? detection, string? source)
+    private void Report(string host, string? detection, string? source, string? program)
     {
+        string? process = program == null ? null : Path.GetFileName(program);
         string name = detection ?? "Phishing.Url";
-        try { _activity.ReportBlock(host, detection: name, source: source ?? "cloud", process: null); } catch { }
+        try { _activity.ReportBlock(host, detection: name, source: source ?? "cloud", process: process); } catch { }
         try { _blockPage?.NoteBlocked(host, name, source ?? "cloud"); } catch { }
 
         var now = DateTime.UtcNow;
@@ -527,8 +707,9 @@ public sealed class UrlFilterProxy : IDisposable
         bool loud = !LastAlertPerHost.TryGetValue(host, out var last) || now - last > AlertRepeatAfter;
         LastAlertPerHost[host] = loud ? now : last;
 
-        if (loud) Log.Alert("HttpFilter", $"BLOCK {host} ({name})");
-        else Log.Debug("HttpFilter", $"BLOCK {host} ({name})");
+        string line = $"BLOCK {host} ({name}, {process ?? "?"})";
+        if (loud) Log.Alert("HttpFilter", line);
+        else Log.Debug("HttpFilter", line);
     }
 
     private static async Task WriteBlockResponseAsync(Stream stream, string host, string? detection,

@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -24,15 +25,19 @@ public sealed class AdListState
 {
     [JsonPropertyName("lists")] public List<AdListSubscription> Lists { get; set; } = new();
     [JsonPropertyName("user_rules")] public List<string> UserRules { get; set; } = new();
+    [JsonPropertyName("catalog_rev")] public int CatalogRev { get; set; }
     [JsonPropertyName("last_update")] public long LastUpdateUnix { get; set; }
     [JsonPropertyName("format")] public int Format { get; set; }
 }
+
+public sealed record AdListSource(string Path, bool DnsOnly, string Name, Uri? Address = null);
 
 public sealed record AdListFailure(string Name, string Url, string Reason, bool HasCachedCopy);
 
 public static class AdListStore
 {
     private const int MinSize = 200;
+    private const int MinPartSize = 1;
     private const int DownloadAttempts = 4;
 
     private static readonly HttpClient Http = CreateClient();
@@ -86,6 +91,7 @@ public static class AdListStore
                 if (state != null)
                 {
                     if (state.Lists.Count == 0) state.Lists = Defaults();
+                    if (state.CatalogRev < AdListCatalog.Revision) AddCatalogDefaults(state);
                     return state;
                 }
             }
@@ -94,7 +100,7 @@ public static class AdListStore
         {
             Log.Warn("AdBlock", $"Failed to read {StatePath}: {ex.Message} — using defaults.");
         }
-        return new AdListState { Lists = Defaults() };
+        return new AdListState { Lists = Defaults(), CatalogRev = AdListCatalog.Revision };
     }
 
     private static volatile string _lastWritten = "";
@@ -128,6 +134,43 @@ public static class AdListStore
             File.Move(tmp, StatePath, overwrite: true);
         }
         catch (Exception ex) { Log.Warn("AdBlock", $"Failed to save {StatePath}: {ex.Message}"); }
+    }
+
+    public static List<string> ReplaceMovedLists(AdListState state)
+    {
+        var changed = new List<string>();
+        for (int i = 0; i < state.Lists.Count; i++)
+        {
+            var list = state.Lists[i];
+            if (list.Custom || !AdListCatalog.Moved.TryGetValue(list.Url, out var target)) continue;
+            var known = state.Lists.Find(l => string.Equals(l.Url, target, StringComparison.OrdinalIgnoreCase));
+            var entry = AdListCatalog.Find(target);
+            if (known != null) known.Enabled |= list.Enabled;
+            if (known != null || entry == null) state.Lists.RemoveAt(i--);
+            else state.Lists[i] = new AdListSubscription
+            {
+                Name = entry.Name, Url = entry.Url, Enabled = list.Enabled, DnsOnly = entry.DnsOnly,
+            };
+            changed.Add(list.Name);
+        }
+        return changed;
+    }
+
+    private static void AddCatalogDefaults(AdListState state)
+    {
+        var moved = ReplaceMovedLists(state);
+        if (moved.Count > 0) Log.Info("AdBlock", $"Filter lists no longer published at their old address were replaced: {string.Join(", ", moved)}.");
+        var known = new HashSet<string>(state.Lists.Select(l => l.Url), StringComparer.OrdinalIgnoreCase);
+        var added = new List<string>();
+        foreach (var e in AdListCatalog.All)
+        {
+            if (!e.DefaultOn || e.AddedIn <= state.CatalogRev || known.Contains(e.Url)) continue;
+            state.Lists.Add(new AdListSubscription { Name = e.Name, Url = e.Url, Enabled = true, DnsOnly = e.DnsOnly });
+            added.Add(e.Name);
+        }
+        state.CatalogRev = AdListCatalog.Revision;
+        if (added.Count > 0) Log.Info("AdBlock", $"Filter catalog revision {AdListCatalog.Revision}: subscribed to {string.Join(", ", added)}.");
+        SaveState(state);
     }
 
     public static List<AdListSubscription> Defaults()
@@ -184,7 +227,7 @@ public static class AdListStore
     }
 
     private static IReadOnlySet<string> TrustedJsSources(
-        AdListState state, IReadOnlyList<(string path, bool dnsOnly, string name)> files)
+        AdListState state, IReadOnlyList<AdListSource> files)
     {
         var trusted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var sub in state.Lists)
@@ -192,8 +235,8 @@ public static class AdListStore
             if (sub.Custom || AdListCatalog.Find(sub.Url) == null) continue;
             var cached = sub.IsUrl ? CacheFileFor(sub.Url) : sub.Url;
             foreach (var f in files)
-                if (string.Equals(f.path, cached, StringComparison.OrdinalIgnoreCase))
-                    trusted.Add(f.path);
+                if (string.Equals(f.Path, cached, StringComparison.OrdinalIgnoreCase))
+                    trusted.Add(f.Path);
         }
         return trusted;
     }
@@ -235,14 +278,14 @@ public static class AdListStore
         return DateTimeOffset.UtcNow - last >= interval;
     }
 
-    private static async Task<List<(string path, bool dnsOnly, string name)>> EnsureCachedAsync(
+    private static async Task<List<AdListSource>> EnsureCachedAsync(
         IEnumerable<AdListSubscription> sources, bool forceDownload,
         Action<string>? progress, CancellationToken ct)
     {
         var enabled = sources.Where(x => x.Enabled && !string.IsNullOrWhiteSpace(x.Url)).ToList();
         int total = enabled.Count, done = 0, failed = 0;
         var failures = new ConcurrentBag<AdListFailure>();
-        var results = new (string path, bool dnsOnly, string name)?[enabled.Count];
+        var results = new AdListSource?[enabled.Count];
 
         using var gate = new SemaphoreSlim(6);
         var tasks = new Task[enabled.Count];
@@ -257,7 +300,7 @@ public static class AdListStore
                 {
                     if (!s.IsUrl)
                     {
-                        results[idx] = File.Exists(s.Url) ? (s.Url, s.DnsOnly, SourceName(s)) : null;
+                        results[idx] = File.Exists(s.Url) ? SourceAt(s, s.Url) : null;
                         return;
                     }
 
@@ -266,7 +309,7 @@ public static class AdListStore
 
                     if (forceDownload || !hadCopy)
                     {
-                        var err = await DownloadAsync(s, cache, ct);
+                        var err = await DownloadAsync(s.Url, cache, MinSize, ct);
                         if (err != null)
                         {
                             Interlocked.Increment(ref failed);
@@ -277,8 +320,10 @@ public static class AdListStore
                         }
                     }
 
-                    results[idx] = File.Exists(cache) && new FileInfo(cache).Length > MinSize
-                        ? (cache, s.DnsOnly, SourceName(s)) : null;
+                    if (!File.Exists(cache) || new FileInfo(cache).Length <= MinSize) return;
+                    var source = SourceAt(s, cache);
+                    if (source.Address != null) await FetchPartsAsync(source, forceDownload, failures, ct);
+                    results[idx] = source;
                 }
                 finally
                 {
@@ -293,10 +338,42 @@ public static class AdListStore
 
         await Task.WhenAll(tasks);
         LastFailures = failures.ToList();
-        return results.Where(p => p != null).Select(p => p!.Value).ToList();
+        return results.OfType<AdListSource>().ToList();
     }
 
-    private static async Task<string?> DownloadAsync(AdListSubscription s, string cache, CancellationToken ct)
+    private static AdListSource SourceAt(AdListSubscription s, string path)
+        => new(path, s.DnsOnly, SourceName(s), Uri.TryCreate(s.Url, UriKind.Absolute, out var address) ? address : null);
+
+    private static async Task FetchPartsAsync(AdListSource list, bool forceDownload,
+                                              ConcurrentBag<AdListFailure> failures, CancellationToken ct)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal) { list.Address!.AbsoluteUri };
+        var pending = new Queue<(string File, Uri Address)>();
+        pending.Enqueue((list.Path, list.Address));
+        while (pending.TryDequeue(out var current))
+        {
+            foreach (var part in AdListReader.Parts(current.File, current.Address))
+            {
+                if (!AdListReader.TryTakePart(seen, part)) continue;
+                var file = AdListReader.FileOf(part);
+                bool hadCopy = File.Exists(file);
+                if (forceDownload || !hadCopy)
+                {
+                    var err = await DownloadAsync(part.AbsoluteUri, file, MinPartSize, ct);
+                    if (err != null)
+                    {
+                        var name = Uri.UnescapeDataString(part.Segments[^1]);
+                        failures.Add(new AdListFailure($"{list.Name}: {name}", part.AbsoluteUri, err, hadCopy));
+                        Log.Warn("AdBlock", $"Part '{name}' of list '{list.Name}' could not be downloaded: {err}"
+                                            + (hadCopy ? " — previous copy kept." : " — the list is used without it."));
+                    }
+                }
+                if (File.Exists(file)) pending.Enqueue((file, part));
+            }
+        }
+    }
+
+    private static async Task<string?> DownloadAsync(string url, string cache, int minSize, CancellationToken ct)
     {
         string err = "unknown error";
         for (int attempt = 1; attempt <= DownloadAttempts; attempt++)
@@ -306,7 +383,7 @@ public static class AdListStore
             {
                 using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 cts.CancelAfter(TimeSpan.FromSeconds(45));
-                using var resp = await Http.GetAsync(s.Url, HttpCompletionOption.ResponseHeadersRead, cts.Token);
+                using var resp = await Http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cts.Token);
                 resp.EnsureSuccessStatusCode();
 
                 long written;
@@ -317,9 +394,10 @@ public static class AdListStore
                     written = file.Length;
                 }
 
-                if (written < MinSize)
+                if (written < minSize || LooksLikeWebPage(tmp))
                 {
-                    err = $"response was only {written} B — not a filter list";
+                    err = written < minSize ? $"response was only {written} B — not a filter list"
+                                            : "the server answered with a web page — not a filter list";
                     File.Delete(tmp);
                 }
                 else
@@ -332,10 +410,19 @@ public static class AdListStore
             {
                 err = DescribeError(ex);
                 try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                if (ex is HttpRequestException { StatusCode: HttpStatusCode.NotFound or HttpStatusCode.Gone
+                                                             or HttpStatusCode.Forbidden }) return err;
             }
             if (attempt < DownloadAttempts) await Task.Delay(400 * attempt, ct);
         }
         return err;
+    }
+
+    private static bool LooksLikeWebPage(string path)
+    {
+        var opening = File.ReadLines(path).Select(line => line.TrimStart()).FirstOrDefault(line => line.Length > 0) ?? "";
+        return opening.StartsWith("<!doctype", StringComparison.OrdinalIgnoreCase)
+               || opening.StartsWith("<html", StringComparison.OrdinalIgnoreCase);
     }
 
     private static string DescribeError(Exception ex)

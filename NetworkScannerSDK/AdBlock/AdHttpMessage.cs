@@ -82,6 +82,6 @@ public sealed class AdHttpMessage
         sb.Append(StartLine).Append("\r\n");
         foreach (var h in Headers) sb.Append(h.Key).Append(": ").Append(h.Value).Append("\r\n");
         sb.Append("\r\n");
-        return Encoding.ASCII.GetBytes(sb.ToString());
+        return Encoding.Latin1.GetBytes(sb.ToString());
     }
 }

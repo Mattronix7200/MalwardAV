@@ -14,14 +14,13 @@ public enum AdResourceType
     WebSocket = 1 << 7,
     Ping = 1 << 8,
     Other = 1 << 9,
+    Subdocument = 1 << 10,
+    Object = 1 << 11,
     All = ~0,
 }
 
 public static class AdResourceTypes
 {
-    public static AdResourceType FromRequest(string? secFetchDest, string url, string? accept)
-        => FromRequest(secFetchDest, url, accept, null, null);
-
     public static AdResourceType FromRequest(string? secFetchDest, string url, string? accept,
                                              string? upgrade, string? method)
     {
@@ -42,12 +41,15 @@ public static class AdResourceTypes
             case "style": return AdResourceType.Stylesheet;
             case "image": return AdResourceType.Image;
             case "font": return AdResourceType.Font;
-            case "document":
+            case "document": return AdResourceType.Document;
             case "iframe":
-            case "frame": return AdResourceType.Document;
+            case "frame":
+            case "fencedframe": return AdResourceType.Subdocument;
             case "audio":
             case "video": return AdResourceType.Media;
             case "empty": return AdResourceType.XmlHttpRequest;
+            case "object":
+            case "embed": return AdResourceType.Object;
         }
 
         if (!string.IsNullOrEmpty(accept))
@@ -70,8 +72,11 @@ public static class AdResourceTypes
                 => AdResourceType.Image,
             ".woff" or ".woff2" or ".ttf" or ".otf" or ".eot" => AdResourceType.Font,
             ".mp4" or ".webm" or ".mp3" or ".m4a" or ".ts" or ".m3u8" => AdResourceType.Media,
-            ".html" or ".htm" or "" => AdResourceType.Document,
+            ".html" or ".htm" or "" when AcceptsPage(accept) => AdResourceType.Document,
             _ => AdResourceType.Other,
         };
     }
+
+    private static bool AcceptsPage(string? accept)
+        => string.IsNullOrEmpty(accept) || accept.Contains("text/html", StringComparison.OrdinalIgnoreCase);
 }

@@ -72,6 +72,20 @@ public sealed class NetworkConfig
         "dotnet.microsoft.com", "visualstudio.com", "nvidia.com",
     };
 
+    public static readonly string[] EssentialServiceDomains =
+    {
+        "msftconnecttest.com", "msftncsi.com", "detectportal.firefox.com",
+        "connectivitycheck.gstatic.com", "connectivitycheck.android.com", "captive.apple.com",
+        "nmcheck.gnome.org",
+        "stripe.com", "stripe.network", "stripecdn.com", "paypal.com", "paypalobjects.com",
+        "payu.com", "payu.pl", "przelewy24.pl", "tpay.com", "dotpay.pl", "blik.com",
+        "imoje.pl", "bm.pl", "autopay.pl", "blikmobile.pl",
+        "adyen.com", "adyenpayments.com", "braintreegateway.com", "braintree-api.com",
+        "checkout.com", "klarna.com", "pay.google.com", "payments.google.com",
+        "apple-pay-gateway.apple.com", "3dsecure.io", "cardinalcommerce.com",
+        "mastercard.com", "visa.com", "visaonline.com",
+    };
+
     public static readonly string[] DefaultSafeDomains =
     {
         "microsoft.com", "windowsupdate.com", "windows.com", "office.com", "live.com",
@@ -112,6 +126,21 @@ public sealed class NetworkConfig
 
     [JsonPropertyName("http_filter")]
     public bool HttpFilter { get; set; } = true;
+
+    [JsonPropertyName("http2_inspection")]
+    public bool Http2Inspection { get; set; } = true;
+
+    [JsonPropertyName("websocket_filtering")]
+    public bool WebSocketFiltering { get; set; } = true;
+
+    [JsonPropertyName("cname_check")]
+    public bool CnameCheck { get; set; } = true;
+
+    [JsonPropertyName("app_filter_mode")]
+    public string AppFilterMode { get; set; } = ProgramFilter.AllExcept;
+
+    [JsonPropertyName("app_filter_list")]
+    public List<string> AppFilterList { get; set; } = new();
 
     [JsonPropertyName("http_filter_port")]
     public int HttpFilterPort { get; set; } = 8119;
@@ -179,6 +208,9 @@ public sealed class NetworkConfig
         var d = domain.ToLowerInvariant().TrimStart('.');
 
         foreach (var ex in PackageRegistryDomains)
+            if (d == ex || d.EndsWith("." + ex, StringComparison.Ordinal)) return true;
+
+        foreach (var ex in EssentialServiceDomains)
             if (d == ex || d.EndsWith("." + ex, StringComparison.Ordinal)) return true;
 
         foreach (var raw in Exclusions)

@@ -206,23 +206,7 @@ public sealed class ServerClient : IDisposable
                 await dst.FlushAsync(ct);
             }
 
-            if (File.Exists(destPath))
-            {
-                try
-                {
-                    File.Replace(tmp, destPath, destinationBackupFileName: null,
-                                 ignoreMetadataErrors: true);
-                }
-                catch (IOException)
-                {
-                    File.Delete(destPath);
-                    File.Move(tmp, destPath);
-                }
-            }
-            else
-            {
-                File.Move(tmp, destPath);
-            }
+            Malward.Engine.Vdeb.DatabaseFile.Replace(tmp, destPath);
             return true;
         }
         catch (Exception ex)

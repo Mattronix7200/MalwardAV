@@ -101,7 +101,9 @@ public sealed class AdReplaceRule
         else
             text = line[..cut] + (rest.Length > 0 ? "," + rest : "");
 
-        return AdFilterRule.Parse(text);
+        var matcher = AdFilterRule.Parse(text);
+        if (matcher != null && !matcher.HasTypes) matcher.AppliesToPages = true;
+        return matcher;
     }
 
     private static int FindDelim(string s, int from)

@@ -272,12 +272,53 @@ public static class FirewallRules
 
     private static readonly object _lolbinGate = new();
 
+    private const string LolbinGroup = "Malward-LOLBin";
+    private const string ProfileMark = "Malward — LOLBin hardening (block outbound, protection profile)";
+
     public static (int created, int skipped, string? error) AddLolbinHardening(bool extended = false)
     {
-        lock (_lolbinGate) return AddLolbinHardeningCore(extended);
+        lock (_lolbinGate) return AddLolbinHardeningCore(extended, "Malward — LOLBin hardening (block outbound)");
     }
 
-    private static (int created, int skipped, string? error) AddLolbinHardeningCore(bool extended)
+    public static (int created, int removed, string? error) FitLolbinHardening(bool wanted, bool extended)
+    {
+        lock (_lolbinGate)
+        {
+            var kept = wanted ? LolbinNames(extended) : Array.Empty<string>();
+            int removed = RemoveProfileRules(name => !kept.Any(bin => name.Contains($" {bin} (", StringComparison.OrdinalIgnoreCase)));
+            if (!wanted) return (0, removed, null);
+            var (created, _, error) = AddLolbinHardeningCore(extended, ProfileMark);
+            return (created, removed, error);
+        }
+    }
+
+    private static int RemoveProfileRules(Func<string, bool> unwanted)
+    {
+        dynamic? policy = null;
+        int removed = 0;
+        try
+        {
+            policy = Activator.CreateInstance(Type.GetTypeFromProgID("HNetCfg.FwPolicy2")!)!;
+            var names = new List<string>();
+            foreach (var rule in policy.Rules)
+            {
+                try
+                {
+                    string group = rule.Grouping ?? "", note = rule.Description ?? "", name = rule.Name ?? "";
+                    if (group == LolbinGroup && note == ProfileMark && unwanted(name)) names.Add(name);
+                }
+                catch { }
+                finally { try { Marshal.ReleaseComObject(rule); } catch { } }
+            }
+            foreach (var name in names)
+                try { policy.Rules.Remove(name); removed++; } catch { }
+        }
+        catch (Exception ex) { Debug.WriteLine("FwRules.RemoveProfileRules: " + ex.Message); }
+        finally { if (policy != null) try { Marshal.ReleaseComObject(policy); } catch { } }
+        return removed;
+    }
+
+    private static string[] LolbinNames(bool extended)
     {
         var recommended = new[]
         {
@@ -313,9 +354,14 @@ public static class FirewallRules
 
             "msdt.exe", "msiexec.exe",
         };
-        var lolbins = extended
+        return extended
             ? recommended.Concat(extendedExtras).Distinct(StringComparer.OrdinalIgnoreCase).ToArray()
             : recommended;
+    }
+
+    private static (int created, int skipped, string? error) AddLolbinHardeningCore(bool extended, string description)
+    {
+        var lolbins = LolbinNames(extended);
         string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
         var sys32 = Path.Combine(winDir, "System32");
         var sysWow = Path.Combine(winDir, "SysWOW64");
@@ -330,7 +376,7 @@ public static class FirewallRules
             string.IsNullOrEmpty(pf) ? "" : Path.Combine(pf, "PowerShell", "7"),
         };
 
-        var existing = RuleNamesInGroup("Malward-LOLBin");
+        var existing = RuleNamesInGroup(LolbinGroup);
 
         int created = 0, skipped = 0;
         string? lastErr = null;
@@ -347,12 +393,12 @@ public static class FirewallRules
                 {
                     Name = name,
                     ApplicationName = full,
-                    Description = "Malward — LOLBin hardening (block outbound)",
+                    Description = description,
                     Protocol = 256,
                     Direction = 2,
                     Allow = false,
                     Enabled = true,
-                    Grouping = "Malward-LOLBin",
+                    Grouping = LolbinGroup,
                 });
                 if (ok) created++; else { skipped++; lastErr = err; }
             }

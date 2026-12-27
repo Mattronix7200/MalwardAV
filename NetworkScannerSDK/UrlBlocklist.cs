@@ -230,7 +230,7 @@ public sealed class UrlBlocklist : IDisposable
             }
             byte[] magic = new byte[4];
             long fileSize;
-            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
+            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete,
                                            bufferSize: 64 * 1024, FileOptions.SequentialScan))
             using (var gz = new GZipStream(fs, CompressionMode.Decompress))
             using (var dst = new FileStream(_datPath, FileMode.Create, FileAccess.Write, FileShare.None,
@@ -307,7 +307,7 @@ public sealed class UrlBlocklist : IDisposable
         }
 
         byte[] data;
-        using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+        using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
         using (var gz = new GZipStream(fs, CompressionMode.Decompress))
         using (var ms = new MemoryStream())
         {

@@ -1,10 +1,12 @@
 ﻿namespace Malward.NetworkScanner.AdBlock;
 
 public sealed record AdListEntry(string Category, string Name, string Url,
-                                 bool DefaultOn = false, bool DnsOnly = false);
+                                 bool DefaultOn = false, bool DnsOnly = false, int AddedIn = 0);
 
 public static class AdListCatalog
 {
+    public const int Revision = 2;
+
     public static readonly AdListEntry[] All =
     {
         new AdListEntry("Reklamy", "AdAway Hosts", "https://adaway.org/hosts.txt", DefaultOn: true, DnsOnly: true),
@@ -19,7 +21,6 @@ public static class AdListCatalog
         new AdListEntry("Reklamy", "BBcan177 MS-4", "https://gist.githubusercontent.com/BBcan177/b6df57cef74e28d90acf1eec93d62d3b/raw/f0996cf5248657ada2adb396f3636be8716b99eb/MS-4", DnsOnly: true),
         new AdListEntry("Reklamy", "Dawsey21 main blacklist", "https://raw.githubusercontent.com/Dawsey21/Lists/master/main-blacklist.txt", DnsOnly: true),
         new AdListEntry("Reklamy", "EasyList", "https://easylist.to/easylist/easylist.txt"),
-        new AdListEntry("Reklamy", "Fanboy's Enhanced Tracking", "https://secure.fanboy.co.nz/enhancedstats.txt"),
         new AdListEntry("Reklamy", "GoodbyeAds — Spotify", "https://raw.githubusercontent.com/jerryn70/GoodbyeAds/master/Extension/GoodbyeAds-Spotify-AdBlock.txt", DnsOnly: true),
         new AdListEntry("Reklamy", "GoodbyeAds — YouTube", "https://raw.githubusercontent.com/jerryn70/GoodbyeAds/master/Extension/GoodbyeAds-YouTube-AdBlock.txt", DnsOnly: true),
         new AdListEntry("Reklamy", "hostsfile.org", "https://hostsfile.org/Downloads/hosts.txt", DnsOnly: true),
@@ -30,7 +31,7 @@ public static class AdListCatalog
         new AdListEntry("Reklamy", "MajkiIT — hostfile", "https://raw.githubusercontent.com/MajkiIT/polish-ads-filter/master/polish-pihole-filters/hostfile.txt", DnsOnly: true),
         new AdListEntry("Reklamy", "MajkiIT — KAD hosts", "https://raw.githubusercontent.com/MajkiIT/polish-ads-filter/master/polish-pihole-filters/kad_host.txt", DnsOnly: true),
         new AdListEntry("Reklamy", "MVPS hosts", "https://winhelp2002.mvps.org/hosts.txt", DnsOnly: true),
-        new AdListEntry("Reklamy", "Peter Lowe (yoyo.org)", "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=hosts;showintro=0", DnsOnly: true),
+        new AdListEntry("Reklamy", "Peter Lowe (yoyo.org)", "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=hosts&showintro=0&mimetype=plaintext", DnsOnly: true),
         new AdListEntry("Reklamy", "ppfeufer AdGuard blocklist", "https://raw.githubusercontent.com/ppfeufer/adguard-filter-list/refs/heads/master/blocklist"),
         new AdListEntry("Reklamy", "Prebake — obtrusive", "https://raw.githubusercontent.com/liamja/Prebake/master/obtrusive.txt"),
         new AdListEntry("Reklamy", "Prigent-Ads (Firebog)", "https://v.firebog.net/hosts/Prigent-Ads.txt", DnsOnly: true),
@@ -41,6 +42,8 @@ public static class AdListCatalog
         new AdListEntry("Reklamy", "StevenBlack — UncheckyAds", "https://raw.githubusercontent.com/StevenBlack/hosts/master/data/UncheckyAds/hosts", DnsOnly: true),
         new AdListEntry("Reklamy", "tiuxo — ads", "https://raw.githubusercontent.com/tiuxo/hosts/refs/heads/master/ads", DnsOnly: true),
         new AdListEntry("Reklamy", "uBlock filters — Ads", "https://raw.githubusercontent.com/uBlockOrigin/uAssetsCDN/main/filters/filters.min.txt", DefaultOn: true),
+        new AdListEntry("Reklamy", "Brave — First Party", "https://raw.githubusercontent.com/brave/adblock-lists/master/brave-lists/brave-firstparty.txt", DefaultOn: true, AddedIn: 1),
+        new AdListEntry("Reklamy", "Brave — First Party (regionalne)", "https://raw.githubusercontent.com/brave/adblock-lists/master/brave-lists/brave-firstparty-regional.txt", AddedIn: 1),
         new AdListEntry("Reklamy", "w3kbl (Firebog)", "https://v.firebog.net/hosts/static/w3kbl.txt", DnsOnly: true),
         new AdListEntry("Reklamy", "YouTube Ad blocklist (kboghdady)", "https://raw.githubusercontent.com/kboghdady/youTube_ads_4_pi-hole/master/black.list"),
         new AdListEntry("Reklamy", "YouTube — domeny reklamowe (kboghdady)", "https://raw.githubusercontent.com/kboghdady/youTube_ads_4_pi-hole/refs/heads/master/youtubelist.txt", DefaultOn: true, DnsOnly: true),
@@ -58,7 +61,6 @@ public static class AdListCatalog
         new AdListEntry("Prywatność i śledzenie", "FadeMind — Spam", "https://raw.githubusercontent.com/hectorm/hmirror/master/data/fademind-add.spam/list.txt", DnsOnly: true),
         new AdListEntry("Prywatność i śledzenie", "JoeWein — spam domains", "https://www.joewein.net/dl/bl/dom-bl-base.txt", DnsOnly: true),
         new AdListEntry("Prywatność i śledzenie", "Legitimate URL Shortener", "https://raw.githubusercontent.com/DandelionSprout/adfilt/master/LegitimateURLShortener.txt"),
-        new AdListEntry("Prywatność i śledzenie", "NextDNS — CNAME cloaking", "https://raw.githubusercontent.com/nextdns/cname-cloaking-blocklist/master/domains", DnsOnly: true),
         new AdListEntry("Prywatność i śledzenie", "NoTrack Blocklist", "https://gitlab.com/quidsup/notrack-blocklists/-/raw/master/notrack-blocklist.txt", DnsOnly: true),
         new AdListEntry("Prywatność i śledzenie", "NoTracking", "https://raw.githubusercontent.com/notracking/hosts-blocklists/master/adblock/adblock.txt", DnsOnly: true),
         new AdListEntry("Prywatność i śledzenie", "Referrer Spam Blacklist", "https://raw.githubusercontent.com/matomo-org/referrer-spam-blacklist/master/spammers.txt", DnsOnly: true),
@@ -85,6 +87,8 @@ public static class AdListCatalog
         new AdListEntry("Uciążliwości", "Social (Sinfonietta)", "https://raw.githubusercontent.com/Sinfonietta/hostfiles/master/social-hosts", DnsOnly: true),
         new AdListEntry("Uciążliwości", "uBlock filters — Annoyances", "https://raw.githubusercontent.com/uBlockOrigin/uAssetsCDN/main/filters/annoyances.min.txt"),
         new AdListEntry("Uciążliwości", "uBlock filters — Annoyances cookies", "https://raw.githubusercontent.com/uBlockOrigin/uAssetsCDN/main/filters/annoyances-cookies.txt"),
+        new AdListEntry("Uciążliwości", "Brave — Cookie notices", "https://raw.githubusercontent.com/brave/adblock-lists/master/brave-lists/brave-cookie-specific.txt", AddedIn: 1),
+        new AdListEntry("Uciążliwości", "Brave — Social", "https://raw.githubusercontent.com/brave/adblock-lists/master/brave-lists/brave-social.txt", AddedIn: 1),
         new AdListEntry("Uciążliwości", "uBlock filters — Resource abuse", "https://raw.githubusercontent.com/uBlockOrigin/uAssetsCDN/main/filters/resource-abuse.txt"),
         new AdListEntry("Uciążliwości", "Web Annoyances Ultralist", "https://raw.githubusercontent.com/yourduskquibbles/webannoyances/master/ultralist.txt"),
 
@@ -96,6 +100,7 @@ public static class AdListCatalog
         new AdListEntry("Poprawki i wyjątki", "uBlock filters — Badware", "https://raw.githubusercontent.com/uBlockOrigin/uAssetsCDN/main/filters/badware.txt", DefaultOn: true),
         new AdListEntry("Poprawki i wyjątki", "uBlock filters — Quick fixes", "https://raw.githubusercontent.com/uBlockOrigin/uAssetsCDN/main/filters/quick-fixes.txt", DefaultOn: true),
         new AdListEntry("Poprawki i wyjątki", "uBlock filters — Unbreak", "https://raw.githubusercontent.com/uBlockOrigin/uAssetsCDN/main/filters/unbreak.txt", DefaultOn: true),
+        new AdListEntry("Poprawki i wyjątki", "Brave — Unbreak", "https://raw.githubusercontent.com/brave/adblock-lists/master/brave-unbreak.txt", DefaultOn: true, AddedIn: 1),
 
         new AdListEntry("Agregaty", "1Hosts Lite", "https://o0.pages.dev/Lite/adblock.txt", DnsOnly: true),
         new AdListEntry("Agregaty", "HaGeZi Light", "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/light.txt", DnsOnly: true),
@@ -107,7 +112,6 @@ public static class AdListCatalog
 
         new AdListEntry("Regionalne — Polska", "CERT.PL Warning List", "https://hole.cert.pl/domains/domains_hosts.txt", DnsOnly: true),
         new AdListEntry("Regionalne — Polska", "EasyList Polish", "https://easylist-downloads.adblockplus.org/easylistpolish.txt", DefaultOn: true),
-        new AdListEntry("Regionalne — Polska", "KAD - Anti-Scam", "https://raw.githubusercontent.com/PolishFiltersTeam/KADhosts/master/KADhosts_without_controversies.txt", DnsOnly: true),
         new AdListEntry("Regionalne — Polska", "Polish Ads Filter (MajkiIT)", "https://raw.githubusercontent.com/MajkiIT/polish-ads-filter/master/polish-adblock-filters/adblock.txt", DefaultOn: true),
         new AdListEntry("Regionalne — Polska", "Polish Anti-Adblock", "https://raw.githubusercontent.com/olegwukr/polish-privacy-filters/master/anti-adblock.txt"),
         new AdListEntry("Regionalne — Polska", "Polish Anti-Annoyances (KADhosts)", "https://raw.githubusercontent.com/PolishFiltersTeam/KADhosts/master/KADhosts.txt", DnsOnly: true),
@@ -147,12 +151,11 @@ public static class AdListCatalog
         new AdListEntry("Regionalne — reszta świata", "China (EasyList China)", "https://easylist-downloads.adblockplus.org/easylistchina.txt"),
         new AdListEntry("Regionalne — reszta świata", "India (IndianList)", "https://easylist-downloads.adblockplus.org/indianlist.txt"),
         new AdListEntry("Regionalne — reszta świata", "Israel (EasyList Hebrew)", "https://raw.githubusercontent.com/easylist/EasyListHebrew/master/EasyListHebrew.txt"),
-        new AdListEntry("Regionalne — reszta świata", "Persian (PersianBlocker)", "https://raw.githubusercontent.com/MasterKia/PersianBlocker/main/PersianBlocker.txt"),
+        new AdListEntry("Regionalne — reszta świata", "Persian (PersianBlocker)", "https://codeberg.org/KhodeKiaa/PersianBlocker/raw/branch/main/PersianBlocker.txt"),
         new AdListEntry("Regionalne — reszta świata", "RU AdList (EasyList+Cyrillic)", "https://easylist-downloads.adblockplus.org/advblock+cssfixes.txt"),
         new AdListEntry("Regionalne — reszta świata", "RU AdList Counters", "https://easylist-downloads.adblockplus.org/cntblock.txt"),
         new AdListEntry("Regionalne — reszta świata", "Thailand (EasyList Thailand)", "https://raw.githubusercontent.com/easylist-thailand/easylist-thailand/master/subscription/easylist-thailand.txt"),
         new AdListEntry("Regionalne — reszta świata", "Turkish (Turk-Adlist)", "https://raw.githubusercontent.com/bkrucarci/turk-adlist/master/hosts", DnsOnly: true),
-        new AdListEntry("Regionalne — reszta świata", "Ukrainian Security Filter", "https://raw.githubusercontent.com/braveinnovators/ukrainian-security-filter/main/lists/domains.txt"),
         new AdListEntry("Regionalne — reszta świata", "Vietnam (ABPVN)", "https://raw.githubusercontent.com/abpvn/abpvn/master/filter/abpvn.txt"),
 
         new AdListEntry("Urządzenia i telemetria", "AdGuard Mobile Ads", "https://filters.adtidy.org/windows/filters/11.txt"),
@@ -186,6 +189,21 @@ public static class AdListCatalog
         new AdListEntry("Agresywne (mogą psuć strony)", "HaGeZi Multi PRO++", "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/pro.plus.txt", DnsOnly: true),
         new AdListEntry("Agresywne (mogą psuć strony)", "HaGeZi Ultimate", "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/ultimate.txt", DnsOnly: true),
     };
+
+    public static readonly IReadOnlyDictionary<string, string> Moved =
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["https://raw.githubusercontent.com/nextdns/cname-cloaking-blocklist/master/domains"] =
+                "https://raw.githubusercontent.com/AdguardTeam/cname-trackers/master/data/combined_disguised_trackers_justdomains.txt",
+            ["https://raw.githubusercontent.com/braveinnovators/ukrainian-security-filter/main/lists/domains.txt"] = "",
+            ["https://secure.fanboy.co.nz/enhancedstats.txt"] = "https://easylist.to/easylist/easyprivacy.txt",
+            ["https://raw.githubusercontent.com/PolishFiltersTeam/KADhosts/master/KADhosts_without_controversies.txt"] =
+                "https://raw.githubusercontent.com/PolishFiltersTeam/KADhosts/master/KADhosts.txt",
+            ["https://raw.githubusercontent.com/MasterKia/PersianBlocker/main/PersianBlocker.txt"] =
+                "https://codeberg.org/KhodeKiaa/PersianBlocker/raw/branch/main/PersianBlocker.txt",
+            ["https://pgl.yoyo.org/adservers/serverlist.php?hostformat=hosts;showintro=0"] =
+                "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=hosts&showintro=0&mimetype=plaintext",
+        };
 
     public static AdListEntry? Find(string url) =>
         Array.Find(All, e => string.Equals(e.Url, url, StringComparison.OrdinalIgnoreCase));

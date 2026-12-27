@@ -6,6 +6,13 @@ namespace Malward.NetworkScanner;
 
 public sealed class BotIpBlocklist
 {
+    private static readonly HashSet<string> PublicResolvers = new(StringComparer.Ordinal)
+    {
+        "1.1.1.1", "1.0.0.1", "1.1.1.2", "1.0.0.2", "1.1.1.3", "1.0.0.3", "8.8.8.8", "8.8.4.4", "9.9.9.9", "149.112.112.112",
+        "94.140.14.14", "94.140.15.15", "94.140.14.140", "94.140.14.141", "208.67.222.222", "208.67.220.220",
+        "185.228.168.168", "185.228.169.168", "76.76.2.1", "76.76.10.1", "86.54.11.1", "86.54.11.201",
+    };
+
     private readonly string _path;
     private readonly object _lock = new();
 
@@ -24,6 +31,7 @@ public sealed class BotIpBlocklist
 
     public bool Contains(string ip)
     {
+        if (PublicResolvers.Contains(ip)) return false;
         lock (_lock) { if (_ipv4.Length == 0 && _other.Count == 0) return false; }
         Reload();
         lock (_lock)

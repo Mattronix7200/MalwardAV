@@ -32,7 +32,7 @@ public sealed class DnsProxy : IDisposable
 
     private const int VerdictCacheCap = 5000;
 
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Task<string>>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Lazy<Task<string>>>
         _inflight = new(StringComparer.OrdinalIgnoreCase);
 
     public int ActivePort => _activePort;
@@ -311,7 +311,7 @@ public sealed class DnsProxy : IDisposable
         return false;
     }
 
-    private static readonly TimeSpan DeepScanWait = TimeSpan.FromMilliseconds(600);
+    private static readonly TimeSpan DeepScanWait = TimeSpan.FromMilliseconds(250);
     private static readonly TimeSpan DeepScanRemember = TimeSpan.FromMinutes(30);
 
 
@@ -345,7 +345,7 @@ public sealed class DnsProxy : IDisposable
 
     private bool ShouldDeepScan(string key)
     {
-        if (IsInfrastructure(key)) return false;
+        if (IsInfrastructure(key) || _adBlock?.IsBlockedDomainForDns(key, out _) == true) return false;
 
         var now = DateTime.UtcNow;
         if (_deepScanned.TryGetValue(key, out var when) && now - when < DeepScanRemember) return false;
@@ -379,6 +379,7 @@ public sealed class DnsProxy : IDisposable
     }
 
     private static readonly TimeSpan HttpVerdictWait = TimeSpan.FromSeconds(8);
+    private static readonly TimeSpan PageVerdictWait = TimeSpan.FromSeconds(1);
 
     private AdBlock.AdBlockService? _adBlock;
 
@@ -397,7 +398,14 @@ public sealed class DnsProxy : IDisposable
         return "Ads.Blocked";
     }
 
-    private static readonly TimeSpan InspectedVerdictWait = TimeSpan.FromMilliseconds(400);
+    public async Task<(bool Blocked, string? Detection, string? Source)> PageVerdictAsync(string host, CancellationToken ct)
+    {
+        string domain = HostPart(host);
+        if (domain.Length == 0 || _config.IsExcluded(domain)) return (false, null, null);
+        return await ScanFoundThreatAsync(domain, PageVerdictWait, ct)
+            ? (true, BuildDetectionName(domain), "cloud")
+            : (false, null, null);
+    }
 
     public Task<(bool Blocked, string? Detection, string? Source)> VerdictForHttpAsync(
         string host, CancellationToken ct) => VerdictForHttpAsync(host, null, false, ct);
@@ -490,7 +498,7 @@ public sealed class DnsProxy : IDisposable
             }
 
             string verdict = await GetCloudVerdictCachedAsync(
-                domain, inspected ? InspectedVerdictWait : HttpVerdictWait, ct);
+                domain, inspected ? TimeSpan.Zero : HttpVerdictWait, ct);
             if (string.Equals(verdict, "malware", StringComparison.OrdinalIgnoreCase))
                 return (true, BuildDetectionName(domain), "cloud");
 
@@ -505,57 +513,82 @@ public sealed class DnsProxy : IDisposable
         return (false, null, null);
     }
 
+    private static readonly TimeSpan LookupWait = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan LookupLimit = TimeSpan.FromSeconds(4);
+    private static readonly TimeSpan CloudRest = TimeSpan.FromSeconds(20);
+    private const int FailuresBeforeRest = 3;
+
+    private int _cloudFailures;
+    private long _cloudRestUntil;
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Task<bool>>
+        _scansRunning = new(StringComparer.OrdinalIgnoreCase);
+
     private async Task<string> GetCloudVerdictCachedAsync(string domain, TimeSpan deepWait, CancellationToken ct)
     {
         var key = domain.ToLowerInvariant();
 
-        if (_verdictCache.TryGetValue(key, out var hit) && DateTime.UtcNow < hit.ExpireUtc)
-            return hit.Verdict;
-
-        Task<string> task;
-        bool owner = false;
-        var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var existing = _inflight.GetOrAdd(key, _ => { owner = true; return tcs.Task; });
-        if (!owner)
+        if (!_verdictCache.TryGetValue(key, out var hit) || DateTime.UtcNow >= hit.ExpireUtc)
         {
-            try { return await existing.WaitAsync(TimeSpan.FromSeconds(3), ct); }
-            catch { return VerdictUnavailable; }
-        }
+            if (Environment.TickCount64 < Interlocked.Read(ref _cloudRestUntil)) return VerdictUnavailable;
 
+            var lookup = _inflight.GetOrAdd(key, k => new Lazy<Task<string>>(() => LookupAsync(domain, k))).Value;
+            string verdict;
+            try { verdict = await lookup.WaitAsync(LookupWait, ct); }
+            catch (TimeoutException) { return VerdictUnavailable; }
+            if (verdict != "unknown") return verdict;
+            return await ScanFoundThreatAsync(key, deepWait, ct) ? "malware" : "unknown";
+        }
+        if (hit.Verdict != "unknown" || deepWait != HttpVerdictWait) return hit.Verdict;
+        return await ScanFoundThreatAsync(key, deepWait, ct) ? "malware" : "unknown";
+    }
+
+    private async Task<bool> ScanFoundThreatAsync(string key, TimeSpan wait, CancellationToken ct)
+    {
+        if (_verdictCache.TryGetValue(key, out var hit) && hit.Verdict == "malware" && DateTime.UtcNow < hit.ExpireUtc) return true;
+        if (!_scansRunning.TryGetValue(key, out var scan)) return false;
+        if (wait > TimeSpan.Zero) await Task.WhenAny(scan, Task.Delay(wait, ct));
+        return scan.IsCompletedSuccessfully && scan.Result;
+    }
+
+    private async Task<string> LookupAsync(string domain, string key)
+    {
+        string verdict = VerdictUnavailable;
         try
         {
-            using var to = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            to.CancelAfter(TimeSpan.FromSeconds(2));
-            var r = await _server.UrlLookupAsync("http://" + domain, to.Token);
-
-            string verdict = r == null ? VerdictUnavailable : (r.Verdict?.ToLowerInvariant() ?? "unknown");
-
-            _verdictCache[key] = (verdict, DateTime.UtcNow.Add(verdict == VerdictUnavailable ? UnavailableTtl : VerdictCacheTtl));
-
-            if (_verdictCache.Count > VerdictCacheCap) PruneVerdictCache();
+            using var limit = new CancellationTokenSource(LookupLimit);
+            var r = await _server.UrlLookupAsync("http://" + domain, limit.Token);
+            if (r != null) verdict = r.Verdict?.ToLowerInvariant() ?? "unknown";
             Log.Debug("DNS", $"cloud /url {domain}: verdict={verdict} source={r?.Source ?? "-"}");
-
-            if (verdict == "unknown" && ShouldDeepScan(key))
-            {
-                var deep = DeepScanAsync(domain, key);
-                var finished = await Task.WhenAny(deep, Task.Delay(deepWait, ct));
-                if (ReferenceEquals(finished, deep) && deep.Result) verdict = "malware";
-            }
-
-            tcs.TrySetResult(verdict);
-            return verdict;
         }
         catch (Exception ex)
         {
             Log.Debug("DNS", $"cloud /url {domain} EXCEPTION: {ex.GetType().Name}: {ex.Message}");
-            _verdictCache[key] = (VerdictUnavailable, DateTime.UtcNow.Add(UnavailableTtl));
-            tcs.TrySetResult(VerdictUnavailable);
-            return VerdictUnavailable;
         }
-        finally
+
+        NoteCloudAnswer(verdict != VerdictUnavailable);
+        _verdictCache[key] = (verdict, DateTime.UtcNow.Add(verdict == VerdictUnavailable ? UnavailableTtl : VerdictCacheTtl));
+        if (_verdictCache.Count > VerdictCacheCap) PruneVerdictCache();
+
+        if (verdict == "unknown" && ShouldDeepScan(key))
         {
-            _inflight.TryRemove(key, out _);
+            var scan = DeepScanAsync(domain, key);
+            _scansRunning[key] = scan;
+            _ = scan.ContinueWith(_ => _scansRunning.TryRemove(key, out Task<bool>? _), TaskScheduler.Default);
         }
+
+        _inflight.TryRemove(key, out _);
+        return verdict;
+    }
+
+    private void NoteCloudAnswer(bool answered)
+    {
+        if (answered) { Interlocked.Exchange(ref _cloudFailures, 0); return; }
+        if (Interlocked.Increment(ref _cloudFailures) < FailuresBeforeRest) return;
+        Interlocked.Exchange(ref _cloudFailures, FailuresBeforeRest - 1);
+        long now = Environment.TickCount64;
+        if (Interlocked.Exchange(ref _cloudRestUntil, now + (long)CloudRest.TotalMilliseconds) < now)
+            Log.Info("DNS", $"The server does not answer address lookups — asking the local database only for {CloudRest.TotalSeconds:F0} s.");
     }
 
     private void PruneVerdictCache()
@@ -610,6 +643,17 @@ public sealed class DnsProxy : IDisposable
             {
                 var resp = recvTask.Result;
 
+                if (checkBotIps && _config.CnameCheck && FindBlockedAlias(domain, resp.Buffer) is { } alias)
+                {
+                    _activity.ReportBlock(domain!, detection: alias.Detection, source: alias.Source,
+                                          process: proc, list: alias.List);
+                    _blockPage?.NoteBlocked(domain!, alias.Detection, alias.Source);
+                    Log.Info("DNS", $"{domain} is an alias of the blocked {alias.Target} ({alias.Detection}, {proc ?? "?"})");
+                    var refused = BuildBlockResponse(req.Buffer);
+                    if (refused != null) await server.SendAsync(refused, refused.Length, req.RemoteEndPoint);
+                    return;
+                }
+
                 if (checkBotIps && !_botIps.IsEmpty)
                 {
                     foreach (var ip in ExtractARecords(resp.Buffer))
@@ -634,31 +678,99 @@ public sealed class DnsProxy : IDisposable
         catch {  }
     }
 
-    private static List<string> ExtractARecords(byte[] buf)
+    private (string Target, string Detection, string Source, string? List)? FindBlockedAlias(string? domain, byte[] answer)
     {
-        var ips = new List<string>();
-        try
+        if (domain == null || _adBlock?.IsAllowedDomain(domain) == true) return null;
+        foreach (var target in ExtractAliases(answer))
         {
-            if (buf.Length < 12) return ips;
-            int qd = (buf[4] << 8) | buf[5];
-            int an = (buf[6] << 8) | buf[7];
-            int pos = 12;
-            for (int q = 0; q < qd; q++) { pos = SkipName(buf, pos); pos += 4; if (pos > buf.Length) return ips; }
-            for (int a = 0; a < an; a++)
-            {
-                pos = SkipName(buf, pos);
-                if (pos + 10 > buf.Length) return ips;
-                int type = (buf[pos] << 8) | buf[pos + 1];
-                int rdlen = (buf[pos + 8] << 8) | buf[pos + 9];
-                pos += 10;
-                if (pos + rdlen > buf.Length) return ips;
-                if (type == 1 && rdlen == 4)
-                    ips.Add($"{buf[pos]}.{buf[pos + 1]}.{buf[pos + 2]}.{buf[pos + 3]}");
-                pos += rdlen;
-            }
+            if (_config.IsExcluded(target)) continue;
+            if (!_config.IsCloudUrlOnly && _blocklist.IsBlocked(target, out _))
+                return (target, BuildDetectionName(target), "local", null);
+            if (_urlCache is { IsLoaded: true } && _urlCache.IsBlocked(target, out _))
+                return (target, BuildDetectionName(target), "cloud", null);
+            if (_adBlock != null && _adBlock.IsBlockedDomainForDns(target, out var list))
+                return (target, AdDetectionName(list), "adblock", list);
         }
-        catch { }
-        return ips;
+        return null;
+    }
+
+    public async Task<IPAddress[]> ResolveUnfilteredAsync(string host, CancellationToken ct)
+    {
+        var name = new System.Globalization.IdnMapping().GetAscii(host);
+        var query = new List<byte>(name.Length + 18);
+        ushort id = (ushort)Random.Shared.Next(1, ushort.MaxValue);
+        query.AddRange(new byte[] { (byte)(id >> 8), (byte)id, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0 });
+        foreach (var label in name.Split('.', StringSplitOptions.RemoveEmptyEntries))
+        {
+            query.Add((byte)label.Length);
+            query.AddRange(Encoding.ASCII.GetBytes(label));
+        }
+        query.AddRange(new byte[] { 0, 0, 1, 0, 1 });
+
+        using var client = new UdpClient();
+        IgnoreConnectionReset(client.Client);
+        var server = string.IsNullOrWhiteSpace(_config.UpstreamDns) ? "1.1.1.1" : _config.UpstreamDns;
+        client.Connect(server, 53);
+        await client.SendAsync(query.ToArray(), ct);
+        using var patience = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        patience.CancelAfter(TimeSpan.FromSeconds(3));
+        while (true)
+        {
+            var answer = (await client.ReceiveAsync(patience.Token)).Buffer;
+            if (answer.Length < 12 || answer[0] != query[0] || answer[1] != query[1]) continue;
+            var addresses = ExtractARecords(answer).Select(IPAddress.Parse).ToArray();
+            return addresses.Length > 0 ? addresses : throw new SocketException((int)SocketError.HostNotFound);
+        }
+    }
+
+    private static IEnumerable<string> ExtractARecords(byte[] answer)
+        => Answers(answer).Where(r => r.Type == 1 && r.Length == 4)
+                          .Select(r => new IPAddress(answer.AsSpan(r.At, 4)).ToString());
+
+    private static IEnumerable<string> ExtractAliases(byte[] answer)
+        => Answers(answer).Where(r => r.Type == 5).Select(r => ReadName(answer, r.At)).Where(n => n.Length > 0);
+
+    private static List<(int Type, int At, int Length)> Answers(byte[] answer)
+    {
+        var records = new List<(int, int, int)>();
+        if (answer.Length < 12) return records;
+        int questions = (answer[4] << 8) | answer[5];
+        int count = (answer[6] << 8) | answer[7];
+        int at = 12;
+        for (int q = 0; q < questions; q++) at = SkipName(answer, at) + 4;
+        for (int a = 0; a < count; a++)
+        {
+            at = SkipName(answer, at);
+            if (at + 10 > answer.Length) break;
+            int type = (answer[at] << 8) | answer[at + 1];
+            int length = (answer[at + 8] << 8) | answer[at + 9];
+            at += 10;
+            if (at + length > answer.Length) break;
+            records.Add((type, at, length));
+            at += length;
+        }
+        return records;
+    }
+
+    private static string ReadName(byte[] buffer, int at)
+    {
+        var name = new StringBuilder(64);
+        for (int steps = 0; steps < 128 && at < buffer.Length; steps++)
+        {
+            int length = buffer[at];
+            if (length == 0) return name.ToString().ToLowerInvariant();
+            if ((length & 0xC0) == 0xC0)
+            {
+                if (at + 1 >= buffer.Length) return "";
+                at = ((length & 0x3F) << 8) | buffer[at + 1];
+                continue;
+            }
+            if (at + 1 + length > buffer.Length) return "";
+            if (name.Length > 0) name.Append('.');
+            name.Append(Encoding.ASCII.GetString(buffer, at + 1, length));
+            at += 1 + length;
+        }
+        return "";
     }
 
     private static int SkipName(byte[] buf, int pos)

@@ -427,7 +427,7 @@ public static class BlockPageAllow
         var h = NormalizeHost(host);
         try
         {
-            var reg = AdBlock.AdFilterRule.RegistrableDomain(h);
+            var reg = AdBlock.AdRuleHash.RegistrableDomain(h);
             return string.IsNullOrEmpty(reg) ? h : reg;
         }
         catch { return h; }

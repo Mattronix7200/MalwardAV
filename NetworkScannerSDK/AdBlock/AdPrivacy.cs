@@ -91,33 +91,30 @@ public static class AdPrivacy
         "ecosia.org", "startpage.com", "qwant.com"
     };
 
-    public static string? StripTrackingParams(string url)
+    public static readonly string[] RequiredParamRules =
     {
-        int q = url.IndexOf('?');
-        if (q < 0) return null;
+        "@@&srcc=ucs$removeparam",
+        "@@||onet.pl/?utm_source=$removeparam",
+        "@@||fakt.pl/*?utm_source=$removeparam",
+        "@@||google.*/maps$removeparam",
+        "@@||archive.*^$removeparam",
+        "@@||web.archive.org^$removeparam",
+        "@@/unsub$removeparam",
+        "@@/optout$removeparam",
+        "@@/confirm$removeparam",
+        "@@/login-redirect/$removeparam",
+        "@@||urldefense.com^$removeparam",
+        "@@||app.plex.tv/auth$removeparam",
+        "@@||transfernow.net^$removeparam=utm_source",
+        "@@||sendgb.com^$removeparam=utm_source",
+        "@@||eneba.com^$removeparam=utm_source",
+        "@@||snrpage.com^$removeparam=utm_source",
+        "@@||tradedoubler.com^$removeparam",
+        "@@||xe.com^$removeparam",
+        "@@||assetstore.unity.com/packages/$removeparam",
+    };
 
-        int hash = url.IndexOf('#', q);
-        var query = hash < 0 ? url[(q + 1)..] : url[(q + 1)..hash];
-        var fragment = hash < 0 ? "" : url[hash..];
-        if (query.Length == 0) return null;
-
-        var kept = new List<string>();
-        bool removed = false;
-        foreach (var pair in query.Split('&'))
-        {
-            if (pair.Length == 0) continue;
-            int eq = pair.IndexOf('=');
-            var name = eq < 0 ? pair : pair[..eq];
-            if (TrackingParams.Contains(name)) { removed = true; continue; }
-            kept.Add(pair);
-        }
-        if (!removed) return null;
-
-        var sb = new StringBuilder(url.Length).Append(url, 0, q);
-        if (kept.Count > 0) sb.Append('?').Append(string.Join("&", kept));
-        sb.Append(fragment);
-        return sb.ToString();
-    }
+    public static bool IsTrackingParam(string name) => TrackingParams.Contains(name);
 
     public static bool IsSearchEngine(string host)
     {

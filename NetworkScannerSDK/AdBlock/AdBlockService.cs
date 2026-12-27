@@ -25,7 +25,8 @@ public sealed class AdBlockService : IDisposable
     public bool HttpFiltering { get; private set; }
     public AdCosmeticOptions Cosmetics { get; } = new();
     public AdRuleStore? Store => _store;
-    public string GenericCss => _store?.GenericCss ?? "";
+    public string GenericCssFor(string? site)
+        => _store is not { } store ? "" : site == null ? store.GenericCss : store.GenericCssFor(site);
     public AdRuleStats Stats => _store?.Stats ?? new AdRuleStats();
     public bool IsLoaded => _store?.IsLoaded == true;
     public AdListState State { get { lock (_lock) return _state; } }
@@ -253,7 +254,37 @@ public sealed class AdBlockService : IDisposable
         "aliorbank.pl", "pekao.com.pl", "credit-agricole.pl", "bnpparibas.pl", "citibank.pl",
         "paypal.com", "stripe.com", "przelewy24.pl", "payu.pl", "blik.com",
         "gov.pl", "epuap.gov.pl", "obywatel.gov.pl", "podatki.gov.pl", "zus.pl",
+        "payu.com", "paypalobjects.com", "stripe.network", "js.stripe.com", "tpay.com", "dotpay.pl",
+        "imoje.pl", "bm.pl", "autopay.pl", "blikmobile.pl",
+        "adyen.com", "braintreegateway.com", "checkout.com", "klarna.com", "revolut.com", "wise.com",
+        "pay.google.com", "payments.google.com", "accounts.youtube.com", "myaccount.google.com",
+        "apple.com", "icloud.com", "login.yahoo.com", "id.atlassian.com", "github.com",
+        "xtb.com", "xtb.pl", "etoro.com", "interactivebrokers.com", "ibkr.com", "degiro.com",
+        "trading212.com", "bossa.pl", "dm.pkobp.pl", "binance.com", "kraken.com", "coinbase.com",
+        "velobank.pl", "nestbank.pl", "bankpocztowy.pl", "bosbank.pl", "inteligo.pl", "envelobank.pl",
+        "toyotabank.pl", "plusbank.pl", "bps.pl", "sgb.pl", "getinbank.pl",
+        "visa.com", "mastercard.com", "cardinalcommerce.com", "3dsecure.io",
+        "steampowered.com", "steamcommunity.com", "epicgames.com", "battle.net",
     };
+
+    private static readonly HashSet<string> SensitiveLabels = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "bank", "banking", "ebank", "ibank", "ebanking", "netbank", "onlinebanking",
+        "pay", "payment", "payments", "checkout", "secure", "secure3d", "3ds", "3dsecure", "acs",
+        "login", "signin", "auth", "oauth", "sso", "idp", "identity", "account", "accounts",
+        "wallet", "trade", "trading", "broker", "invest", "gov",
+    };
+
+    private static bool LooksSensitive(string host)
+    {
+        foreach (var label in host.Split('.', '-'))
+        {
+            if (label.Length == 0) continue;
+            if (SensitiveLabels.Contains(label)) return true;
+            if (label.StartsWith("xstation", StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        return false;
+    }
 
     public bool IsBypassed(string host)
     {
@@ -265,12 +296,15 @@ public sealed class AdBlockService : IDisposable
         return false;
     }
 
+    public bool IsInspectionBypassed(string host)
+        => IsBypassed(host) || LooksSensitive(AdRuleHash.NormalizeHost(host));
+
     public bool ShouldInspect(string host)
-        => Enabled && HttpFiltering && IsLoaded && !IsBypassed(host)
+        => Enabled && HttpFiltering && IsLoaded && !IsInspectionBypassed(host)
            && !AdCaptcha.IsChallengeHost(host);
 
     public bool CanInspectForThreats(string host)
-        => !IsBypassed(host) && !AdCaptcha.IsChallengeHost(host);
+        => !IsInspectionBypassed(host) && !AdCaptcha.IsChallengeHost(host);
 
     public bool IsBlockedDomainForDns(string host, out string listName)
     {
@@ -287,32 +321,45 @@ public sealed class AdBlockService : IDisposable
         return store != null && store.IsLoaded && store.IsAllowedDomain(host);
     }
 
-    public List<AdReplaceRule> ReplaceRulesFor(string url, string host, string? docHost,
-                                               AdResourceType type)
+    public List<AdReplaceRule> ReplaceRulesFor(AdRequest request)
     {
         var store = _store;
         if (store == null || !store.IsLoaded) return new List<AdReplaceRule>();
-        try { return store.GetReplaceRules(url, host, docHost, type); }
-        catch { return new List<AdReplaceRule>(); }
+        try { return store.GetReplaceRules(request); }
+        catch (ObjectDisposedException) { return new List<AdReplaceRule>(); }
     }
 
-    public AdBlockVerdict Decide(string url, string host, string? docHost, AdResourceType type)
+    public AdCleanedAddress? CleanAddress(AdRequest request, string target)
+    {
+        var store = _store;
+        if (!Enabled || store is not { IsLoaded: true } || !target.Contains('?')) return null;
+        if (!Cosmetics.Stealth || !Cosmetics.Privacy.StripUrlParams) return null;
+        if (IsBypassed(request.Host) || AdCaptcha.IsChallenge(request.Url, request.Host)) return null;
+        try
+        {
+            return store.GetStealthExemptions(request.PageHost).Contains("*") ? null : store.CleanAddress(request, target);
+        }
+        catch (ObjectDisposedException) { return null; }
+    }
+
+    public AdBlockVerdict Decide(AdRequest request)
     {
         var verdict = new AdBlockVerdict();
         var store = _store;
         if (!Enabled || store == null || !store.IsLoaded) return verdict;
-        if (IsBypassed(host)) return verdict;
-        if (AdCaptcha.IsChallenge(url, host)) return verdict;
+        if (IsBypassed(request.Host) || AdCaptcha.IsChallenge(request.Url, request.Host)) return verdict;
 
-        if (store.ShouldBlockRequest(url, host, docHost, type, out var rule, out var redirect, out var list))
-        {
-            verdict.Blocked = true;
-            verdict.Rule = rule;
-            verdict.List = list;
-            verdict.Redirect = redirect;
-            verdict.Detection = DetectionName(list);
-            Interlocked.Increment(ref BlockedRequests);
-        }
+        AdMatch? match;
+        try { match = store.Match(request); }
+        catch (ObjectDisposedException) { return verdict; }
+        if (match == null) return verdict;
+
+        verdict.Blocked = true;
+        verdict.Rule = match.Rule;
+        verdict.List = match.List;
+        verdict.Redirect = match.Redirect;
+        verdict.Detection = DetectionName(match.List);
+        Interlocked.Increment(ref BlockedRequests);
         return verdict;
     }
 

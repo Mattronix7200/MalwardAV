@@ -48,7 +48,7 @@ public sealed class AdHttpReader
                     && _buffer[i + 2] == (byte)'\r' && _buffer[i + 3] == (byte)'\n')
                 {
                     int len = i + 4 - _start;
-                    var head = Encoding.ASCII.GetString(_buffer, _start, len);
+                    var head = Encoding.Latin1.GetString(_buffer, _start, len);
                     _start += len;
                     return head;
                 }
@@ -119,6 +119,30 @@ public sealed class AdHttpReader
             if (crlf == null) return ChunkedCopyResult.Failed;
             if (target != null) await WriteAsciiAsync(target, "\r\n", ct);
             copied += size;
+        }
+    }
+
+    public async Task<bool> CopyDechunkedAsync(Stream target, CancellationToken ct)
+    {
+        while (true)
+        {
+            var line = await ReadLineAsync(ct);
+            if (line == null || !int.TryParse(line.Split(';')[0].Trim(),
+                    System.Globalization.NumberStyles.HexNumber, null, out int size) || size < 0) return false;
+
+            if (size == 0)
+            {
+                while (true)
+                {
+                    var trailer = await ReadLineAsync(ct);
+                    if (trailer == null) return false;
+                    if (trailer.Length == 0) return true;
+                }
+            }
+
+            if (!await CopyExactAsync(target, size, ct)) return false;
+            await target.FlushAsync(ct);
+            if (await ReadLineAsync(ct) == null) return false;
         }
     }
 

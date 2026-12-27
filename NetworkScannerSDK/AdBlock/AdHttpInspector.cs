@@ -4,28 +4,31 @@ namespace Malward.NetworkScanner.AdBlock;
 
 public sealed class AdHttpInspector
 {
-    private readonly AdBlockService _adBlock;
-    private readonly Action<string, string, AdBlockVerdict>? _onBlocked;
-    private readonly Func<string, string?, string, Stream, CancellationToken, Task<bool>>? _pathGuard;
+    private readonly AdBlockService? _adBlock;
+    private readonly Action<AdSession, string, AdBlockVerdict>? _onBlocked;
+    private readonly Func<AdSession, string?, string, Stream, CancellationToken, Task<bool>>? _pathGuard;
     private readonly Action? _onPageRewritten;
+    private readonly Action<string, List<string>>? _onAddressCleaned;
+    private readonly AdRedirectGuard _redirects = new();
 
-    public AdHttpInspector(AdBlockService adBlock,
-                           Action<string, string, AdBlockVerdict>? onBlocked = null,
-                           Func<string, string?, string, Stream, CancellationToken, Task<bool>>? pathGuard = null,
-                           Action? onPageRewritten = null)
+    public AdHttpInspector(AdBlockService? adBlock,
+                           Action<AdSession, string, AdBlockVerdict>? onBlocked = null,
+                           Func<AdSession, string?, string, Stream, CancellationToken, Task<bool>>? pathGuard = null,
+                           Action? onPageRewritten = null,
+                           Action<string, List<string>>? onAddressCleaned = null)
     {
         _adBlock = adBlock;
         _onBlocked = onBlocked;
         _pathGuard = pathGuard;
         _onPageRewritten = onPageRewritten;
+        _onAddressCleaned = onAddressCleaned;
     }
 
-    public async Task RunAsync(Stream client, Stream upstream, string host, bool secure,
-                               CancellationToken ct, string? firstHead = null)
+    public async Task<string?> RunAsync(AdHttpReader fromClient, Stream client, Stream upstream,
+                                        AdSession session, CancellationToken ct, string? firstHead = null)
     {
-        var fromClient = new AdHttpReader(client);
         var fromUpstream = new AdHttpReader(upstream);
-        string scheme = secure ? "https" : "http";
+        var filter = session.FilterContent ? _adBlock : null;
         var pending = firstHead;
 
         while (!ct.IsCancellationRequested)
@@ -33,64 +36,91 @@ public sealed class AdHttpInspector
             string? head;
             if (pending != null) { head = pending; pending = null; }
             else head = await fromClient.ReadHeadAsync(ct);
-            if (head == null) return;
+            if (head == null) return null;
 
             var request = AdHttpMessage.ParseRequest(head);
-            if (request == null) return;
+            if (request == null) return null;
 
-            string url = BuildUrl(scheme, host, request);
-            string? docHost = DocumentHost(request);
-            var type = AdResourceTypes.FromRequest(request.Get("Sec-Fetch-Dest"), url,
-                request.Get("Accept"), request.Get("Upgrade"), request.Method);
-
-            if (HostOnly(host).Equals(AdPageRewriter.GenericCssHost, StringComparison.OrdinalIgnoreCase))
+            if (session.ViaPlainProxy)
             {
-                if (!await DrainBodyAsync(fromClient, request, ct)) return;
-                await WriteGenericCssAsync(client, ct);
-                if (request.WantsClose()) return;
+                if (firstHead == null && !BelongsTo(session, request)) return head;
+                firstHead = null;
+                UseOriginForm(request);
+            }
+
+            var ad = Describe(session, request);
+
+            if (_pathGuard != null && await _pathGuard(session, PathOf(request), head, client, ct)) return null;
+
+            bool skipRules = ad.Type == AdResourceType.WebSocket && !session.FilterWebSockets;
+            if (filter != null && !skipRules && filter.Decide(ad) is { Blocked: true } verdict)
+            {
+                if (!await DrainBodyAsync(fromClient, request, ct)) return null;
+                _onBlocked?.Invoke(session, ad.Url, verdict);
+                await AdStubResponse.WriteAsync(client, ad.Type, verdict.Redirect, ad.Url, AdStubResponse.AdMarker, ct);
+                if (request.WantsClose()) return null;
                 continue;
             }
 
-            if (_pathGuard != null
-                && await _pathGuard(HostOnly(host), PathOf(request), head, client, ct)) return;
-
-            var verdict = _adBlock.Decide(url, HostOnly(host), docHost, type);
-            if (verdict.Blocked)
+            if (filter?.CleanAddress(OnItsOwnPage(ad), request.Target) is { } cleaned)
             {
-                if (!await DrainBodyAsync(fromClient, request, ct)) return;
-                _onBlocked?.Invoke(HostOnly(host), url, verdict);
-                await WriteStubAsync(client, type, verdict.Redirect, url, ct);
-                if (request.WantsClose()) return;
-                continue;
+                var address = ad.Url[..^PathOf(request).Length] + cleaned.Target;
+                bool navigation = IsNavigation(request, ad);
+                if (navigation && _redirects.Allows(address))
+                {
+                    _onAddressCleaned?.Invoke(ad.Url, cleaned.Removed);
+                    if (!await DrainBodyAsync(fromClient, request, ct)) return null;
+                    await AdStubResponse.WriteRedirectAsync(client, address, ct);
+                    if (request.WantsClose()) return null;
+                    continue;
+                }
+                if (!navigation)
+                {
+                    _onAddressCleaned?.Invoke(ad.Url, cleaned.Removed);
+                    request.Target = cleaned.Target;
+                    request.StartLine = $"{request.Method} {request.Target} {request.Version}";
+                }
             }
 
-            ApplyRequestPrivacy(request, HostOnly(host), docHost);
-            LimitAcceptEncoding(request);
+            if (filter != null)
+            {
+                ApplyRequestPrivacy(filter, request, ad);
+                LimitAcceptEncoding(request);
+            }
 
             await upstream.WriteAsync(request.Serialize(), ct);
-            if (!await ForwardBodyAsync(fromClient, upstream, request, ct)) return;
+            if (!await ForwardBodyAsync(fromClient, upstream, request, ct)) return null;
             await upstream.FlushAsync(ct);
 
             var responseHead = await fromUpstream.ReadHeadAsync(ct);
-            if (responseHead == null) return;
+            if (responseHead == null) return null;
 
             var response = AdHttpMessage.ParseResponse(responseHead);
-            if (response == null) return;
+            if (response == null) return null;
+
+            while (response.StatusCode is >= 100 and < 200 and not 101)
+            {
+                await client.WriteAsync(response.Serialize(), ct);
+                await client.FlushAsync(ct);
+                responseHead = await fromUpstream.ReadHeadAsync(ct);
+                if (responseHead == null) return null;
+                response = AdHttpMessage.ParseResponse(responseHead);
+                if (response == null) return null;
+            }
 
             bool noBody = response.StatusCode is 204 or 304
                           || (response.StatusCode >= 100 && response.StatusCode < 200)
                           || request.Method.Equals("HEAD", StringComparison.OrdinalIgnoreCase);
 
-            if (!noBody && response.StatusCode is >= 200 and < 300
-                && WantsRewrite(request, response, url, HostOnly(host), docHost, type))
+            if (filter != null && !noBody && response.StatusCode is >= 200 and < 300
+                && WantsRewrite(filter, request, response, ad))
             {
-                var handled = await RewriteBodyAsync(fromUpstream, client, request, response,
-                                                     url, HostOnly(host), docHost, type, ct);
-                if (handled == RewriteOutcome.Failed) return;
+                var handled = await RewriteBodyAsync(filter, fromUpstream, client, response, ad, ct);
+                if (handled == RewriteOutcome.Failed) return null;
                 if (handled == RewriteOutcome.Done)
                 {
                     await client.FlushAsync(ct);
-                    if (response.WantsClose() || request.WantsClose()) return;
+                    if (response.WantsClose() || request.WantsClose()) return null;
                     continue;
                 }
             }
@@ -100,43 +130,88 @@ public sealed class AdHttpInspector
             if (response.StatusCode == 101)
             {
                 await PumpBothAsync(fromClient, client, fromUpstream, upstream, ct);
-                return;
+                return null;
             }
 
             if (!noBody)
             {
                 if (response.IsChunked())
                 {
-                    if (!await fromUpstream.CopyChunkedAsync(client, ct)) return;
+                    if (!await fromUpstream.CopyChunkedAsync(client, ct)) return null;
                 }
                 else
                 {
                     long len = response.ContentLength();
                     if (len >= 0)
                     {
-                        if (!await fromUpstream.CopyExactAsync(client, len, ct)) return;
+                        if (!await fromUpstream.CopyExactAsync(client, len, ct)) return null;
                     }
                     else
                     {
                         await fromUpstream.CopyRestAsync(client, ct);
-                        return;
+                        return null;
                     }
                 }
             }
 
             await client.FlushAsync(ct);
-            if (response.WantsClose() || request.WantsClose()) return;
+            if (response.WantsClose() || request.WantsClose()) return null;
         }
+        return null;
+    }
+
+    private static AdRequest Describe(AdSession session, AdHttpMessage request)
+    {
+        bool webSocket = request.Get("Upgrade")?.Contains("websocket", StringComparison.OrdinalIgnoreCase) == true;
+        string scheme = webSocket ? (session.Secure ? "wss" : "ws") : session.Secure ? "https" : "http";
+        string url = scheme + "://" + (request.Get("Host") ?? session.Host) + PathOf(request);
+        var type = AdResourceTypes.FromRequest(request.Get("Sec-Fetch-Dest"), url,
+            request.Get("Accept"), request.Get("Upgrade"), request.Method);
+
+        return new AdRequest(url, session.Host, DocumentHost(request), type)
+        {
+            CrossSite = request.Get("Sec-Fetch-Site")?.Trim().ToLowerInvariant() switch
+            {
+                "cross-site" => true,
+                "same-origin" or "same-site" or "none" => false,
+                _ => null,
+            },
+            Method = request.Method,
+            Program = session.ProgramName,
+        };
+    }
+
+    private static AdRequest OnItsOwnPage(AdRequest ad)
+        => ad.IsPage
+            ? new AdRequest(ad.Url, ad.Host, ad.Host, ad.Type) { Method = ad.Method, Program = ad.Program }
+            : ad;
+
+    private static bool IsNavigation(AdHttpMessage request, AdRequest ad)
+        => request.Method == "GET" && ad.Type is AdResourceType.Document or AdResourceType.Subdocument
+           && request.Get("Sec-Fetch-Mode")?.Trim() == "navigate";
+
+    private static bool BelongsTo(AdSession session, AdHttpMessage request)
+    {
+        var (host, port) = UrlFilterProxy.SplitAuthority(
+            UrlFilterProxy.HostOf(request.Target, "Host: " + request.Get("Host")), 80);
+        return port == session.Port && string.Equals(host, session.Host, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static void UseOriginForm(AdHttpMessage request)
+    {
+        AdPageRewriter.Remove(request, "Proxy-Connection");
+        AdPageRewriter.Remove(request, "Proxy-Authorization");
+        request.Target = PathOf(request);
+        request.StartLine = $"{request.Method} {request.Target} {request.Version}";
     }
 
     private enum RewriteOutcome { Done, Passthrough, Failed }
 
-    private bool WantsRewrite(AdHttpMessage request, AdHttpMessage response, string url,
-                              string host, string? docHost, AdResourceType type)
+    private static bool WantsRewrite(AdBlockService filter, AdHttpMessage request, AdHttpMessage response, AdRequest ad)
     {
-        var o = _adBlock.Cosmetics;
-        if (_adBlock.Store is not { IsLoaded: true }) return false;
-        if (AdCaptcha.IsChallenge(url, host)) return false;
+        var o = filter.Cosmetics;
+        if (filter.Store is not { IsLoaded: true }) return false;
+        if (AdCaptcha.IsChallenge(ad.Url, ad.Host)) return false;
 
         if (AdPageRewriter.LooksLikeHtml(response))
         {
@@ -147,15 +222,14 @@ public sealed class AdHttpInspector
             return true;
         }
 
-        if (o.YouTube && AdYouTubeFilter.IsYouTubeHost(host) && AdYouTubeFilter.IsPlayerJson(url))
+        if (o.YouTube && AdYouTubeFilter.IsYouTubeHost(ad.Host) && AdYouTubeFilter.IsPlayerJson(ad.Url))
             return true;
 
-        return _adBlock.ReplaceRulesFor(url, host, docHost, type).Count > 0;
+        return filter.ReplaceRulesFor(ad).Count > 0;
     }
 
-    private async Task<RewriteOutcome> RewriteBodyAsync(AdHttpReader fromUpstream, Stream client,
-        AdHttpMessage request, AdHttpMessage response, string url, string host, string? docHost,
-        AdResourceType type, CancellationToken ct)
+    private async Task<RewriteOutcome> RewriteBodyAsync(AdBlockService filter, AdHttpReader fromUpstream,
+        Stream client, AdHttpMessage response, AdRequest ad, CancellationToken ct)
     {
         long declared = response.ContentLength();
         if (declared > AdPageRewriter.MaxBodyBytes) return RewriteOutcome.Passthrough;
@@ -193,14 +267,14 @@ public sealed class AdHttpInspector
 
         bool changed = false;
 
-        foreach (var rule in _adBlock.ReplaceRulesFor(url, host, docHost, type))
+        foreach (var rule in filter.ReplaceRulesFor(ad))
         {
             var replaced = rule.Apply(text);
             if (!ReferenceEquals(replaced, text) && replaced != text) { text = replaced; changed = true; }
         }
 
-        if (_adBlock.Cosmetics.YouTube && AdYouTubeFilter.IsYouTubeHost(host)
-            && AdPageRewriter.LooksLikeJson(response) && AdYouTubeFilter.IsPlayerJson(url))
+        if (filter.Cosmetics.YouTube && AdYouTubeFilter.IsYouTubeHost(ad.Host)
+            && AdPageRewriter.LooksLikeJson(response) && AdYouTubeFilter.IsPlayerJson(ad.Url))
         {
             var (ytChanged, ytJson) = AdYouTubeFilter.StripPlayerJson(text);
             if (ytChanged) { text = ytJson; changed = true; }
@@ -208,12 +282,12 @@ public sealed class AdHttpInspector
 
         if (AdPageRewriter.LooksLikeHtml(response) && LooksLikeDocument(text))
         {
-            var result = AdPageRewriter.Rewrite(text, host, _adBlock.Store!, _adBlock.Cosmetics);
+            var result = AdPageRewriter.Rewrite(text, ad.Host, filter.Store!, filter.Cosmetics);
             if (result.Changed)
             {
                 text = result.Html;
                 changed = true;
-                Interlocked.Add(ref _adBlock.CosmeticInjections, 1);
+                Interlocked.Increment(ref filter.CosmeticInjections);
                 _onPageRewritten?.Invoke();
             }
         }
@@ -272,13 +346,13 @@ public sealed class AdHttpInspector
         return true;
     }
 
-    private void ApplyRequestPrivacy(AdHttpMessage request, string host, string? docHost)
+    private static void ApplyRequestPrivacy(AdBlockService filter, AdHttpMessage request, AdRequest ad)
     {
-        var o = _adBlock.Cosmetics;
+        var o = filter.Cosmetics;
         if (!o.Stealth) return;
         var p = o.Privacy;
 
-        var exemptions = _adBlock.Store?.GetStealthExemptions(docHost ?? host);
+        var exemptions = filter.Store?.GetStealthExemptions(ad.DocHost ?? ad.Host);
         bool exemptAll = exemptions != null && exemptions.Contains("*");
         if (exemptAll) return;
 
@@ -303,16 +377,6 @@ public sealed class AdHttpInspector
                     request.Headers.Add(new KeyValuePair<string, string>("Referer", trimmed));
             }
         }
-
-        if (p.StripUrlParams)
-        {
-            var cleaned = AdPrivacy.StripTrackingParams(request.Target);
-            if (cleaned != null && cleaned != request.Target)
-            {
-                request.Target = cleaned;
-                request.StartLine = $"{request.Method} {request.Target} {request.Version}";
-            }
-        }
     }
 
     public async Task ServeGenericCssAsync(Stream client, CancellationToken ct)
@@ -325,7 +389,7 @@ public sealed class AdHttpInspector
             var request = AdHttpMessage.ParseRequest(head);
             if (request == null) return;
             if (!await DrainBodyAsync(reader, request, ct)) return;
-            await WriteGenericCssAsync(client, ct);
+            await WriteGenericCssAsync(client, AdPageRewriter.SiteOf(request.Target), ct);
             if (request.WantsClose()) return;
         }
     }
@@ -350,9 +414,9 @@ public sealed class AdHttpInspector
             "Accept-Encoding", kept.Count > 0 ? string.Join(", ", kept) : "gzip, deflate, br"));
     }
 
-    private async Task WriteGenericCssAsync(Stream client, CancellationToken ct)
+    private async Task WriteGenericCssAsync(Stream client, string? site, CancellationToken ct)
     {
-        var css = Encoding.UTF8.GetBytes(_adBlock.GenericCss);
+        var css = Encoding.UTF8.GetBytes(_adBlock?.GenericCssFor(site) ?? "");
         var header = "HTTP/1.1 200 OK\r\n"
                      + "Content-Type: text/css; charset=utf-8\r\n"
                      + $"Content-Length: {css.Length}\r\n"
@@ -362,12 +426,6 @@ public sealed class AdHttpInspector
         await client.WriteAsync(Encoding.ASCII.GetBytes(header), ct);
         if (css.Length > 0) await client.WriteAsync(css, ct);
         await client.FlushAsync(ct);
-    }
-
-    private static string HostOnly(string hostPort)
-    {
-        int colon = hostPort.LastIndexOf(':');
-        return colon > 0 ? hostPort[..colon] : hostPort;
     }
 
     private static string PathOf(AdHttpMessage request)
@@ -381,17 +439,6 @@ public sealed class AdHttpInspector
         }
         if (target.Length == 0) return "/";
         return target[0] == '/' ? target : "/" + target;
-    }
-
-    private static string BuildUrl(string scheme, string host, AdHttpMessage request)
-    {
-        var target = request.Target;
-        if (target.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
-            || target.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
-            return target;
-        var authority = request.Get("Host") ?? host;
-        if (!target.StartsWith("/", StringComparison.Ordinal)) target = "/" + target;
-        return scheme + "://" + authority + target;
     }
 
     private static string? DocumentHost(AdHttpMessage request)
@@ -422,10 +469,6 @@ public sealed class AdHttpInspector
         if (len > 0) return await reader.CopyExactAsync(target, len, ct);
         return true;
     }
-
-    private static Task WriteStubAsync(Stream client, AdResourceType type, string? redirect,
-                                       string url, CancellationToken ct)
-        => AdStubResponse.WriteAsync(client, type, redirect, url, AdStubResponse.AdMarker, ct);
 
     private static async Task PumpBothAsync(AdHttpReader clientReader, Stream client,
                                             AdHttpReader upstreamReader, Stream upstream,

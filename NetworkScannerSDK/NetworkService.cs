@@ -136,9 +136,12 @@ public sealed class NetworkService : IAsyncDisposable
             _httpFilter = new UrlFilterProxy(_leaves, _activity, _blockPage,
                 (host, path, inspected, ct) => _proxy!.VerdictForHttpAsync(host, path, inspected, ct),
                 host => _proxy!.HasPathRules(host),
-            (host, path) => _proxy!.PathVerdict(host, path));
+                (host, path) => _proxy!.PathVerdict(host, path),
+                (host, ct) => _proxy!.ResolveUnfilteredAsync(host, ct),
+                (host, ct) => _proxy!.PageVerdictAsync(host, ct));
 
             _httpFilter.AttachAdBlock(_adBlock);
+            ApplyFilterOptions();
 
             if (_httpFilter.Start(_config.HttpFilterPort))
             {
@@ -319,6 +322,40 @@ public sealed class NetworkService : IAsyncDisposable
         });
     }
 
+    private void ApplyFilterOptions()
+    {
+        if (_httpFilter == null) return;
+        _httpFilter.AllowHttp2 = _config.Http2Inspection;
+        _httpFilter.FilterWebSockets = _config.WebSocketFiltering;
+        _httpFilter.Programs = new ProgramFilter(_config.AppFilterMode, _config.AppFilterList);
+    }
+
+    private void ReloadFilterOptions(NetworkConfig fresh)
+    {
+        bool quicChanged = fresh.BlockQuic != _config.BlockQuic;
+        bool changed = quicChanged
+                       || fresh.Http2Inspection != _config.Http2Inspection
+                       || fresh.WebSocketFiltering != _config.WebSocketFiltering
+                       || fresh.AppFilterMode != _config.AppFilterMode
+                       || !(fresh.AppFilterList ?? new()).SequenceEqual(_config.AppFilterList ?? new());
+        if (!changed) return;
+
+        _config.Http2Inspection = fresh.Http2Inspection;
+        _config.WebSocketFiltering = fresh.WebSocketFiltering;
+        _config.AppFilterMode = fresh.AppFilterMode;
+        _config.AppFilterList = fresh.AppFilterList ?? new();
+        _config.BlockQuic = fresh.BlockQuic;
+        ApplyFilterOptions();
+        if (quicChanged && _httpFilter is { IsRunning: true })
+        {
+            if (_config.BlockQuic) _quic.Apply();
+            else _quic.Remove();
+        }
+        Log.Info("Config", $"Filter options reloaded without a restart (HTTP/2 {_config.Http2Inspection}, "
+                           + $"WebSocket {_config.WebSocketFiltering}, QUIC block {_config.BlockQuic}, "
+                           + $"{_httpFilter?.Programs}).");
+    }
+
     private void ReloadExclusionsIfChanged()
     {
         if (_stopping) return;
@@ -331,6 +368,7 @@ public sealed class NetworkService : IAsyncDisposable
             _exclusionsStampUtc = stamp;
 
             var fresh = NetworkConfig.Load(path);
+            ReloadFilterOptions(fresh);
             var now = fresh.Exclusions ?? new List<string>();
             var before = _config.Exclusions ?? new List<string>();
             if (now.Count == before.Count
