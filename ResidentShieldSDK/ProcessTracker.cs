@@ -32,6 +32,8 @@ public sealed record ProcessChange(
     bool   IsAutostart,
     DateTimeOffset Timestamp);
 
+public sealed record BehaviorSignal(string Key, string Category, BehaviorSeverity Severity, string Description);
+
 public enum ProcRep
 {
     Unknown = 0,
@@ -50,7 +52,28 @@ public sealed class ProcessTracker
 
     private readonly ConcurrentDictionary<int, RepRecord>            _rep     = new();
 
+    private readonly ConcurrentDictionary<int, Dictionary<string, BehaviorSignal>> _signals = new();
+
     private const int MaxChangesPerProcess = 2000;
+    private const int MaxSignalsPerProcess = 200;
+
+    public void NoteSignal(int pid, BehaviorSignal signal)
+    {
+        if (!_procs.ContainsKey(pid)) return;
+        var known = _signals.GetOrAdd(pid, _ => new Dictionary<string, BehaviorSignal>());
+        lock (known)
+        {
+            if (known.TryGetValue(signal.Key, out var earlier) ? earlier.Severity < signal.Severity
+                                                               : known.Count < MaxSignalsPerProcess)
+                known[signal.Key] = signal;
+        }
+    }
+
+    public IReadOnlyList<BehaviorSignal> GetSignals(int pid)
+    {
+        if (!_signals.TryGetValue(pid, out var known)) return [];
+        lock (known) return known.Values.ToArray();
+    }
 
     public void SetReputation(int pid, RepRecord rec)
     {
@@ -68,7 +91,7 @@ public sealed class ProcessTracker
         try
         {
             var fi = new FileInfo(r.ImagePath);
-            if (!fi.Exists || fi.Length != r.Size || fi.LastWriteTimeUtc != r.MtimeUtc)
+            if (fi.Exists && (fi.Length != r.Size || fi.LastWriteTimeUtc != r.MtimeUtc))
                 return ProcRep.Unknown;
         }
         catch { return ProcRep.Unknown; }
@@ -81,13 +104,15 @@ public sealed class ProcessTracker
             if (!_procs.ContainsKey(pid)) _rep.TryRemove(pid, out _);
     }
 
-    public void Register(int pid, int parentPid, string name, string imagePath, string cmdLine)
+    public void Register(int pid, int parentPid, string name, string imagePath, string cmdLine,
+        bool started = false, DateTimeOffset? startedAt = null)
     {
         bool reused = _procs.TryGetValue(pid, out var existing)
-                   && existing.ImagePath.Length > 0 && imagePath.Length > 0
-                   && !string.Equals(existing.ImagePath, imagePath, StringComparison.OrdinalIgnoreCase);
+                   && ((existing.ImagePath.Contains('\\') && imagePath.Contains('\\')
+                        && !string.Equals(existing.ImagePath, imagePath, StringComparison.OrdinalIgnoreCase))
+                       || (started && (_exited.ContainsKey(pid) || existing.ParentPid != parentPid)));
 
-        var info = new ProcessInfo(pid, parentPid, name, imagePath, cmdLine, DateTimeOffset.UtcNow);
+        var info = new ProcessInfo(pid, parentPid, name, imagePath, cmdLine, startedAt ?? DateTimeOffset.UtcNow);
 
         if (existing == null)
         {
@@ -97,21 +122,36 @@ public sealed class ProcessTracker
         }
         else if (reused)
         {
+            _exited.TryRemove(pid, out _);
             _procs[pid]   = info;
             _changes[pid] = new List<ProcessChange>();
             _ransom.TryRemove(pid, out _);
             _rep.TryRemove(pid, out _);
+            _signals.TryRemove(pid, out _);
+            _clean.TryRemove(pid, out _);
         }
         else
         {
             var merged = existing;
-            if (string.IsNullOrEmpty(existing.ImagePath) && !string.IsNullOrEmpty(imagePath))
-                merged = info;
+            if (!existing.ImagePath.Contains('\\') && imagePath.Length > 0)
+                merged = info with
+                {
+                    StartTime = existing.StartTime,
+                    ParentPid = parentPid > 0 ? parentPid : existing.ParentPid,
+                    CommandLine = cmdLine.Length > 0 ? cmdLine : existing.CommandLine,
+                };
             else if (string.IsNullOrEmpty(existing.CommandLine) && !string.IsNullOrEmpty(cmdLine))
                 merged = existing with { CommandLine = cmdLine, ParentPid = parentPid };
             _procs[pid] = merged;
             _changes.TryAdd(pid, new List<ProcessChange>());
         }
+    }
+
+    public void UpdateImagePath(int pid, string imagePath)
+    {
+        if (_procs.TryGetValue(pid, out var existing)
+            && !string.Equals(existing.ImagePath, imagePath, StringComparison.OrdinalIgnoreCase))
+            _procs[pid] = existing with { ImagePath = imagePath };
     }
 
     public void Unregister(int pid)
@@ -154,13 +194,26 @@ public sealed class ProcessTracker
         _changes.TryRemove(pid, out _);
         _ransom.TryRemove(pid, out _);
         _rep.TryRemove(pid, out _);
+        _signals.TryRemove(pid, out _);
+        _clean.TryRemove(pid, out _);
     }
 
     public (int Tracked, int Exited) MemoryStats => (_procs.Count, _exited.Count);
 
+    private const int MaxAuthors = 10_000;
+    private readonly ConcurrentDictionary<string, int> _lastAuthor = new(StringComparer.OrdinalIgnoreCase);
+
+    public bool ChangedByAnother(int pid, string path)
+        => _lastAuthor.TryGetValue(path, out int author) && author != pid;
+
     public void RecordFileOp(int pid, ChangeKind kind, string path)
     {
         Add(pid, new ProcessChange(pid, kind, path, null, false, DateTimeOffset.UtcNow));
+        if (kind is ChangeKind.FileModify or ChangeKind.FileDelete && EncryptedDocument.IsDocument(path))
+        {
+            if (_lastAuthor.Count >= MaxAuthors) _lastAuthor.Clear();
+            _lastAuthor[path] = pid;
+        }
 
         var track = _ransom.GetOrAdd(pid, _ => new RansomTrack());
         if (kind is ChangeKind.FileCreate)
@@ -184,15 +237,67 @@ public sealed class ProcessTracker
         if (!_changes.TryGetValue(pid, out var list)) return;
         lock (list)
         {
-            if (list.Count >= MaxChangesPerProcess) return;
+            if (list.Count >= MaxChangesPerProcess) MakeRoom(list);
             list.Add(change);
         }
+    }
+
+    private static void MakeRoom(List<ProcessChange> list)
+    {
+        int older = list.Count / 2, index = 0;
+        list.RemoveAll(c => index++ < older && !c.IsAutostart
+            && c.Kind is ChangeKind.RegCreate or ChangeKind.RegSet or ChangeKind.RegDelete or ChangeKind.FileModify);
+        if (list.Count >= MaxChangesPerProcess * 3 / 4) list.RemoveRange(0, MaxChangesPerProcess / 4);
     }
 
     public ProcessInfo? GetProcess(int pid)
     {
         _procs.TryGetValue(pid, out var info);
         return info;
+    }
+
+    public bool HasExited(int pid) => _exited.ContainsKey(pid);
+
+    public bool WasReplaced(int pid, DateTimeOffset seenAt)
+        => GetProcess(pid) is { } current && current.StartTime > seenAt;
+
+    public bool IsGone(int pid, DateTimeOffset seenAt) => HasExited(pid) || WasReplaced(pid, seenAt);
+
+    public List<int> GetLineage(int pid, Func<int, int> liveParent, int maxDepth = 12)
+    {
+        var result = new List<int>();
+        var seen = new HashSet<int> { pid };
+        int current = pid;
+        while (result.Count < maxDepth)
+        {
+            var child = GetProcess(current);
+            int parent = child?.ParentPid ?? 0;
+            if (parent <= 0) parent = liveParent(current);
+            if (parent <= 4 || !seen.Add(parent)) break;
+            if (child != null && GetProcess(parent) is { } known && known.StartTime > child.StartTime) break;
+            result.Add(parent);
+            current = parent;
+        }
+        return result;
+    }
+
+    private readonly ConcurrentDictionary<int, Dictionary<string, (DateTimeOffset Changed, bool Stage)>> _clean = new();
+
+    public bool IsKnownClean(int pid, string path, DateTimeOffset changed, bool stage)
+    {
+        if (!_clean.TryGetValue(pid, out var files)) return false;
+        lock (files) return files.TryGetValue(path, out var seen) && seen.Changed == changed && seen.Stage == stage;
+    }
+
+    public void MarkClean(int pid, string path, DateTimeOffset changed, bool stage)
+    {
+        if (!_procs.ContainsKey(pid)) return;
+        var files = _clean.GetOrAdd(pid, _ => new(StringComparer.OrdinalIgnoreCase));
+        lock (files)
+        {
+            if (files.Count > 2 * MaxChangesPerProcess) files.Clear();
+            files[path] = (changed, stage);
+        }
     }
 
     public IReadOnlyList<ProcessChange> GetChanges(int pid)
@@ -233,7 +338,10 @@ public sealed class ProcessTracker
         => _ransom.TryGetValue(pid, out var t) ? t.CountWithin(windowMs) : 0;
 
     public IEnumerable<ProcessInfo> GetChildren(int pid)
-        => _procs.Values.Where(p => p.ParentPid == pid && p.Pid != pid);
+    {
+        var since = GetProcess(pid)?.StartTime ?? DateTimeOffset.MinValue;
+        return _procs.Values.Where(p => p.ParentPid == pid && p.Pid != pid && p.StartTime >= since);
+    }
 
     public IReadOnlyList<int> GetProcessTree(int pid)
     {

@@ -16,7 +16,7 @@ public sealed class HipsFileWatcher : IDisposable
     private readonly ConcurrentDictionary<string, DateTime> _recent = new(StringComparer.OrdinalIgnoreCase);
     private CancellationTokenSource? _cts;
     private Task? _loop;
-    private DateTime _lastRescan = DateTime.MinValue;
+    private long _lastRescanTick = long.MinValue;
 
     private static string BaselineDir => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
@@ -56,10 +56,10 @@ public sealed class HipsFileWatcher : IDisposable
             {
                 try { Drain(); } catch (Exception ex) { Log.Debug("HIPS-Plik", ex.Message); }
 
-                if ((DateTime.UtcNow - _lastRescan).TotalSeconds > 30)
+                if (_lastRescanTick == long.MinValue || Environment.TickCount64 - _lastRescanTick > 30_000)
                 {
                     try { Attach(); } catch { }
-                    _lastRescan = DateTime.UtcNow;
+                    _lastRescanTick = Environment.TickCount64;
                 }
                 try { await Task.Delay(1000, ct); } catch { break; }
             }
@@ -355,15 +355,20 @@ public sealed class HipsFileWatcher : IDisposable
                 break;
 
             case "file.shortcuts":
-                if (!ShortcutChanged(path)) return;
-                extra = JudgeTarget(TargetOfShortcut(path), out canJudge);
+                if (!ShortcutRedirected(path)) return;
+                extra = InterpreterInShortcut(path) ?? JudgeTarget(TargetOfShortcut(path), out canJudge);
                 if (extra == null && canJudge) return;
                 break;
 
             case "file.tasks":
-                if (path.EndsWith(".job", StringComparison.OrdinalIgnoreCase)) { extra = "zadanie w starym formacie"; break; }
+                if (path.EndsWith(".job", StringComparison.OrdinalIgnoreCase)) { extra = Loc.T("zadanie w starym formacie"); break; }
 
-                if (TaskRunsNoProgram(path)) return;
+                if (TaskHandler.Of(path) is { } handler)
+                {
+                    extra = handler.SuspectReason();
+                    if (extra == null) return;
+                    break;
+                }
                 extra = JudgeTarget(TargetOfTask(path), out canJudge);
 
                 if (!canJudge && IsSystemOwnedTask(path)) return;
@@ -390,7 +395,7 @@ public sealed class HipsFileWatcher : IDisposable
             case "file.systemp":
                 if (!IsExecutableFile(path)) return;
                 if (HipsTrust.IsTrustedProgram(path)) return;
-                extra = "program bez zaufanego podpisu w katalogu tymczasowym systemu";
+                extra = Loc.T("program bez zaufanego podpisu w katalogu tymczasowym systemu");
                 break;
 
             default:
@@ -404,7 +409,7 @@ public sealed class HipsFileWatcher : IDisposable
             extra = (extra == null ? "" : extra + "; ") + Loc.T("nie ustalono celu, więc nie cofnięto automatycznie");
         }
 
-        string detail = $"{rule.Name}: {path}" + (extra != null ? $" ({extra})" : "");
+        string detail = $"{Loc.T(rule.Name)}: {path}" + (extra != null ? $" ({extra})" : "");
         string action = effective == HipsRules.Mode.Block ? "block" : effective == HipsRules.Mode.Log ? "log" : "ask";
         _activity.ReportHips(ruleId, rule.Name, "plik", path, detail, action,
                              fix: effective == HipsRules.Mode.Ask
@@ -456,22 +461,6 @@ public sealed class HipsFileWatcher : IDisposable
         {
             return true;
         }
-    }
-
-    private static bool TaskRunsNoProgram(string path)
-    {
-        try
-        {
-            if (path.EndsWith(".job", StringComparison.OrdinalIgnoreCase)) return false;
-            var fi = new FileInfo(path);
-            if (!fi.Exists || fi.Length > 512 * 1024) return false;
-            var xml = File.ReadAllText(path);
-            if (xml.IndexOf("<Exec", StringComparison.OrdinalIgnoreCase) >= 0) return false;
-
-            return xml.IndexOf("<ComHandler", StringComparison.OrdinalIgnoreCase) >= 0
-                || xml.IndexOf("<Actions", StringComparison.OrdinalIgnoreCase) >= 0;
-        }
-        catch { return false; }
     }
 
     private static bool IsExecutableFile(string path)
@@ -561,37 +550,34 @@ public sealed class HipsFileWatcher : IDisposable
 
     private static string? TargetOfShortcut(string path)
     {
-        try
-        {
-            if (path.EndsWith(".url", StringComparison.OrdinalIgnoreCase))
-            {
-                foreach (var line in File.ReadAllLines(path))
-                    if (line.StartsWith("URL=", StringComparison.OrdinalIgnoreCase))
-                    {
-                        var v = line[4..].Trim();
-                        if (v.StartsWith("file:///", StringComparison.OrdinalIgnoreCase))
-                            v = Uri.UnescapeDataString(v[8..]).Replace('/', '\\');
-                        return File.Exists(v) ? v : null;
-                    }
-                return null;
-            }
-
-            var bytes = File.ReadAllBytes(path);
-            if (bytes.Length > 4 * 1024 * 1024) return null;
-            foreach (var text in new[] { System.Text.Encoding.Latin1.GetString(bytes),
-                                         System.Text.Encoding.Unicode.GetString(bytes) })
-            {
-                foreach (Match m in Regex.Matches(text,
-                             @"[A-Za-z]:\\[^\x00-\x1F""<>|?*]{2,240}?\.(?:exe|com|bat|cmd|scr|ps1|vbs|js|dll)",
-                             RegexOptions.IgnoreCase))
-                {
-                    var cand = Environment.ExpandEnvironmentVariables(m.Value);
-                    if (File.Exists(cand)) return cand;
-                }
-            }
-            return null;
-        }
+        try { return PathsInShortcut(path).FirstOrDefault(File.Exists); }
         catch { return null; }
+    }
+
+    private static IEnumerable<string> PathsInShortcut(string path)
+    {
+        if (Path.GetExtension(path).Equals(".url", StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (var line in File.ReadAllLines(path))
+            {
+                if (!line.StartsWith("URL=", StringComparison.OrdinalIgnoreCase)) continue;
+                var value = line[4..].Trim();
+                if (value.StartsWith("file:///", StringComparison.OrdinalIgnoreCase))
+                    yield return Uri.UnescapeDataString(value[8..]).Replace('/', '\\');
+                yield break;
+            }
+            yield break;
+        }
+
+        var bytes = File.ReadAllBytes(path);
+        if (bytes.Length > 4 * 1024 * 1024) yield break;
+        if (ShortcutFile.Target(bytes) is { } target && RunsCode(target)) yield return target;
+        foreach (var text in new[] { System.Text.Encoding.Latin1.GetString(bytes),
+                                     System.Text.Encoding.Unicode.GetString(bytes) })
+            foreach (Match m in Regex.Matches(text,
+                         @"[A-Za-z]:\\[^\x00-\x1F""<>|?*]{2,240}?\.(?:exe|com|bat|cmd|scr|ps1|vbs|js|dll)",
+                         RegexOptions.IgnoreCase))
+                yield return Environment.ExpandEnvironmentVariables(m.Value);
     }
 
     private static string? ResolveOnPath(string command)
@@ -628,21 +614,70 @@ public sealed class HipsFileWatcher : IDisposable
                            .Where(l => l.Length > 0 && !l.StartsWith("#"))
                            .ToList();
             if (added.Count == 0) return false;
-            extra = "dodano: " + string.Join(", ", added.Take(3)) + (added.Count > 3 ? $" (+{added.Count - 3})" : "");
+            extra = Loc.F("dodano: {0}", string.Join(", ", added.Take(3)) + (added.Count > 3 ? $" (+{added.Count - 3})" : ""));
             return true;
         }
         catch { return false; }
     }
 
-    private static bool ShortcutChanged(string path)
+    private static string? InterpreterInShortcut(string path)
+    {
+        try
+        {
+            var target = TargetOfShortcut(path);
+            return ProgramIdentity.IsScriptHost(target)
+                ? Loc.F("skrót innego programu uruchamia teraz interpreter poleceń: {0}", target!)
+                : null;
+        }
+        catch { return null; }
+    }
+
+    internal static bool ShortcutRedirected(string path)
     {
         try
         {
             var baseline = BaselinePath(path);
-            if (!File.Exists(baseline)) { SaveBaseline(path); return true; }
-            return !File.ReadAllBytes(path).SequenceEqual(File.ReadAllBytes(baseline));
+            if (!File.Exists(baseline))
+            {
+                SaveBaseline(path);
+                return Path.GetExtension(path).ToLowerInvariant() is ".scf" or ".pif";
+            }
+            if (File.ReadAllBytes(path).SequenceEqual(File.ReadAllBytes(baseline))) return false;
+            if (StartsOtherProgram(baseline, path)) return true;
+            SaveBaseline(path);
+            return false;
         }
         catch { return false; }
+    }
+
+    private static bool RunsCode(string path)
+        => BehaviorAnalyzer.IsExecutableFile(path)
+           || Path.GetExtension(path).ToLowerInvariant() is ".pif" or ".msc" or ".reg" or ".wsc" or ".sct" or ".py" or ".pyw";
+
+    private static bool OpensDocument(string shortcut)
+    {
+        try
+        {
+            if (Path.GetExtension(shortcut).Equals(".url", StringComparison.OrdinalIgnoreCase))
+                return ReadLinesSafe(shortcut).Any(line => line.StartsWith("URL=http://", StringComparison.OrdinalIgnoreCase)
+                                                           || line.StartsWith("URL=https://", StringComparison.OrdinalIgnoreCase));
+            var data = File.ReadAllBytes(shortcut);
+            return ShortcutFile.FinalName(data) is { } name && !RunsCode(name) && !ShortcutFile.HasExpandablePath(data);
+        }
+        catch { return false; }
+    }
+
+    internal static bool StartsOtherProgram(string before, string after)
+    {
+        var programs = PathsInShortcut(before).ToList();
+        if (programs.Count > 0 && !programs.Any(File.Exists)) return false;
+
+        string? was = programs.FirstOrDefault(), now = PathsInShortcut(after).FirstOrDefault();
+        if (now == null) return !OpensDocument(after);
+        if (was == null) return true;
+        return !was.Equals(now, StringComparison.OrdinalIgnoreCase)
+            && !(!ProgramIdentity.IsPartOfWindows(now)
+                 && string.Equals(Path.GetDirectoryName(was), Path.GetDirectoryName(now), StringComparison.OrdinalIgnoreCase));
     }
 
     private static string[] ReadLinesSafe(string path)
@@ -709,9 +744,9 @@ public sealed class HipsFileWatcher : IDisposable
                     var baseline = BaselinePath(path);
                     if (!File.Exists(baseline))
                     {
-                        return ThreatHandler.QuarantineForHips(path, HipsRules.ById(ruleId)?.Name ?? ruleId);
+                        return ThreatHandler.QuarantineForHips(path);
                     }
-                    File.Copy(baseline, path, overwrite: true);
+                    Malward.BackupEngine.UserFile.Copy(baseline, path);
                     return true;
                 }
 
@@ -725,7 +760,7 @@ public sealed class HipsFileWatcher : IDisposable
                         if (outcome.Ok) return true;
                         Log.Warn("HIPS-Plik", $"Task removal failed: {outcome.Error}");
                     }
-                    return ThreatHandler.QuarantineForHips(path, "Folder zadań harmonogramu");
+                    return ThreatHandler.QuarantineForHips(path);
                 }
 
                 case "file.ads":
@@ -733,7 +768,7 @@ public sealed class HipsFileWatcher : IDisposable
 
                 default:
 
-                    return ThreatHandler.QuarantineForHips(path, HipsRules.ById(ruleId)?.Name ?? ruleId);
+                    return ThreatHandler.QuarantineForHips(path);
             }
         }
         catch (Exception ex) { Log.Warn("HIPS-Plik", $"Revert failed: {ex.Message}"); return false; }
@@ -848,7 +883,7 @@ public sealed class HipsFileWatcher : IDisposable
 
         if (mode == HipsRules.Mode.Block)
         {
-            bool undone = ThreatHandler.QuarantineForHips(path, rule.Name);
+            bool undone = ThreatHandler.QuarantineForHips(path);
             Log.Alert("HIPS", $"[{rule.Name}] {detail} — {(undone ? "moved to quarantine" : "FAILED to quarantine")}");
             _notify.Threat(undone ? "Blocked file from malicious address" : "Failed to block file",
                            path, rule.Name, AlertSeverity.High);
@@ -902,7 +937,7 @@ public sealed class HipsFileWatcher : IDisposable
         }
 
         if (HostVerdicts.TryGetValue(host, out var cached)
-            && (DateTime.UtcNow - cached.When) < TimeSpan.FromMinutes(30))
+            && DateTime.UtcNow - cached.When is var age && age >= TimeSpan.Zero && age < TimeSpan.FromMinutes(30))
         {
             ip = host;
             return cached.Bad;

@@ -57,6 +57,8 @@ public sealed class ScanEngine : IDisposable
     {
         _config      = config;
         _malscanPath = FindMalscan(config.MalscanPath);
+        Malward.Engine.Vdeb.HashOverlay.Loaded = static text => Log.Info("VPS", text);
+        Malward.Engine.Vdeb.HashOverlay.Failed = static text => Log.Error("VPS", text);
         _vps         = new VpsLookup();
         _whitelist   = new WhitelistLookup();
         _maxBytes    = (long)Math.Max(1, config.MaxFileSizeMb) * 1024 * 1024;
@@ -85,16 +87,19 @@ public sealed class ScanEngine : IDisposable
         Malward.Engine.Core.DetectionNames.Prefix
         + (byodHash.Length >= 8 ? byodHash.Substring(0, 8) : byodHash).ToLowerInvariant();
 
-    private bool IsTrusted(string filePath, string md5, string sha256)
+    private enum TrustReason { None, SystemFile, OwnComponent, Whitelist }
+
+    private TrustReason TrustOf(string filePath, string md5, string sha256)
     {
-        if (ByodHit(md5, sha256) != null) return false;
-
-        if (Malward.Engine.Util.SystemFileCheck.IsGenuineSystemFile(filePath)) return true;
-
-        if (SystemGuard.IsOwnComponent(filePath)) return true;
-        if (_whitelist.IsWhitelisted(md5, sha256)) return true;
-        return false;
+        if (ByodHit(md5, sha256) != null) return TrustReason.None;
+        if (Malward.Engine.Util.SystemFileCheck.IsGenuineSystemFile(filePath)) return TrustReason.SystemFile;
+        if (SystemGuard.IsOwnComponent(filePath)) return TrustReason.OwnComponent;
+        if (_whitelist.IsWhitelisted(md5, sha256)) return TrustReason.Whitelist;
+        return TrustReason.None;
     }
+
+    private bool IsTrusted(string filePath, string md5, string sha256)
+        => TrustOf(filePath, md5, sha256) != TrustReason.None;
 
     public bool IsBehaviorTrusted(string filePath)
     {
@@ -149,20 +154,27 @@ public sealed class ScanEngine : IDisposable
         }
 
         var detection = _vps.Lookup(md5, sha256);
+        bool whitelistConflict = false;
         if (detection != null)
         {
-            if (IsTrusted(filePath, md5, sha256))
+            var trust = TrustOf(filePath, md5, sha256);
+            bool cloudReady = CloudRescanActive && Pipeline() != null;
+            if (trust == TrustReason.Whitelist && cloudReady)
             {
-                Log.Info("VPS", "VPS hit ignored (whitelist or genuine Microsoft system file): "
-                                + Path.GetFileName(filePath));
+                whitelistConflict = true;
+                Log.Warn("VPS", $"{Path.GetFileName(filePath)} is listed as {detection} and is also on the whitelist — the cloud engines decide.");
+            }
+            else if (trust != TrustReason.None)
+            {
+                Log.Info("VPS", $"VPS hit ignored ({trust}): " + Path.GetFileName(filePath));
                 return new ScanResult(filePath, ScanVerdict.Clean, null, "whitelisted", sha256, md5);
             }
-            if (!CloudRescanActive || Pipeline() == null)
+            else if (!cloudReady)
             {
                 Log.Alert("VPS", $"HIT {Path.GetFileName(filePath)} → {detection}");
                 return new ScanResult(filePath, ScanVerdict.Threat, detection, "VPS local", sha256, md5);
             }
-            Log.Info("VPS", $"HIT {Path.GetFileName(filePath)} → {detection}; confirming with the cloud before acting.");
+            if (!whitelistConflict) Log.Info("VPS", $"HIT {Path.GetFileName(filePath)} → {detection}; confirming with the cloud before acting.");
         }
 
         if (detection == null && string.IsNullOrEmpty(_malscanPath) && Pipeline() == null)
@@ -186,6 +198,13 @@ public sealed class ScanEngine : IDisposable
 
         if (detection != null)
         {
+            if (whitelistConflict && result.Verdict != ScanVerdict.Threat)
+            {
+                Log.Info("VPS", $"{Path.GetFileName(filePath)}: the cloud engines did not confirm {detection} ({result.Detail}) — the whitelist entry stands.");
+                var clean = new ScanResult(filePath, ScanVerdict.Clean, null, "whitelisted", sha256, md5);
+                if (result.Verdict == ScanVerdict.Clean) _verdictCache.Set(sha256, clean);
+                return clean;
+            }
             if (result.Verdict == ScanVerdict.Clean)
             {
                 Log.Info("VPS", $"{Path.GetFileName(filePath)}: the cloud did not confirm {detection} ({result.Detail}) — treated as clean.");
@@ -436,16 +455,26 @@ public sealed class ScanEngine : IDisposable
 
     private static async Task<bool> WaitFileReadyAsync(string path, CancellationToken ct)
     {
+        long lastLength = -1;
+        DateTime lastWrite = default;
         for (int i = 0; i < 12; i++)
         {
             try
             {
-                using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-                if (fs.Length > 0 || i >= 2) return true;
+                using var h = File.OpenHandle(path, FileMode.Open, FileAccess.Read,
+                                              FileShare.ReadWrite | FileShare.Delete);
+                long length = RandomAccess.GetLength(h);
+                DateTime written = File.GetLastWriteTimeUtc(h);
+                if (length > 0 && DateTime.UtcNow - written > TimeSpan.FromSeconds(2)) return true;
+                if (length == lastLength && written == lastWrite && (length > 0 || i >= 2)) return true;
+                lastLength = length;
+                lastWrite = written;
             }
-            catch (IOException) { }
+            catch (FileNotFoundException) { return true; }
+            catch (DirectoryNotFoundException) { return true; }
             catch (UnauthorizedAccessException) { return true; }
-            try { await Task.Delay(100, ct); } catch { return false; }
+            catch (IOException) { }
+            try { await Task.Delay(150, ct); } catch { return false; }
         }
         return true;
     }
@@ -465,9 +494,35 @@ public sealed class ScanEngine : IDisposable
         return end < 0 ? line[start..] : line[start..end];
     }
 
+    internal static bool IsTrustedScannerHint(string hint)
+    {
+        if (string.IsNullOrWhiteSpace(hint)) return false;
+        try
+        {
+            var full = Path.GetFullPath(hint);
+            var appDir = Path.GetFullPath(Path.GetDirectoryName(
+                Environment.ProcessPath ?? AppContext.BaseDirectory) ?? "").TrimEnd(Path.DirectorySeparatorChar);
+            if (appDir.Length < 4) return false;
+            if (!string.Equals(Path.GetDirectoryName(full)?.TrimEnd(Path.DirectorySeparatorChar), appDir,
+                               StringComparison.OrdinalIgnoreCase))
+                return false;
+            if (!File.Exists(full)) return false;
+            return (File.GetAttributes(full) & FileAttributes.ReparsePoint) == 0;
+        }
+        catch { return false; }
+    }
+
+    private static string? AcceptedHint(string hint)
+    {
+        if (string.IsNullOrWhiteSpace(hint)) return null;
+        if (IsTrustedScannerHint(hint)) return Path.GetFullPath(hint);
+        Log.Alert("ScanEngine", $"Ignoring malscan_path from the settings — it is outside the program folder: {hint}");
+        return null;
+    }
+
     internal static string LocateMalscan(string hint)
     {
-        if (!string.IsNullOrEmpty(hint) && File.Exists(hint)) return hint;
+        if (AcceptedHint(hint) is { } accepted) return accepted;
 
         var appDir = Path.GetDirectoryName(
             Environment.ProcessPath ?? AppContext.BaseDirectory) ?? "";
@@ -486,7 +541,7 @@ public sealed class ScanEngine : IDisposable
 
     private static string FindMalscan(string hint)
     {
-        if (!string.IsNullOrEmpty(hint) && File.Exists(hint)) return hint;
+        if (AcceptedHint(hint) is { } accepted) return accepted;
 
         var appDir = Path.GetDirectoryName(
             Environment.ProcessPath ?? AppContext.BaseDirectory) ?? "";
@@ -511,7 +566,7 @@ public sealed class ScanEngine : IDisposable
     {
         const int CHUNK = 1 << 20;
         using var fs = new FileStream(path, FileMode.Open, FileAccess.Read,
-            FileShare.ReadWrite, CHUNK, FileOptions.SequentialScan);
+            FileShare.ReadWrite | FileShare.Delete, CHUNK, FileOptions.SequentialScan);
         using var md5 = MD5.Create();
         using var sha = SHA256.Create();
         var buf = new byte[CHUNK];

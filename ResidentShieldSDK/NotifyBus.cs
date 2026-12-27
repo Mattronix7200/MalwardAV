@@ -12,7 +12,7 @@ public sealed class NotifyBus
 
     private readonly object _lock = new();
 
-    public enum Decision { Quarantine, Delete }
+    public enum Decision { Quarantine, Delete, Ignore, Block, Allow, NoAnswer }
 
     public static void ClearStale()
     {
@@ -27,12 +27,13 @@ public sealed class NotifyBus
     }
 
     public void NotifyAuto(string file, string detection, string actionDone, string process = "",
-                           string source = "")
+                           string source = "", bool behaviour = false)
     {
         Append(new
         {
             id = Guid.NewGuid().ToString("N"),
             mode = "auto",
+            behaviour,
             file,
             name = Path.GetFileName(file),
             detection,
@@ -47,13 +48,15 @@ public sealed class NotifyBus
                                 int fromBkf, int fromVss, int pid, string threat,
                                 IEnumerable<string>? paths = null, string? filePath = null,
                                 IEnumerable<(string Stored, string Original)>? quarantined = null,
-                                bool deleted = false)
+                                string outcome = "quarantine", string process = "", int changesReverted = 0)
     {
         Append(new
         {
             quarantined = (quarantined ?? Array.Empty<(string, string)>()).Take(64)
                 .Select(q => new { stored = q.Stored, original = q.Original }).ToArray(),
-            action = deleted ? "delete" : "quarantine",
+            action = outcome,
+            process,
+            changes_reverted = changesReverted,
 
             file_path = filePath ?? "",
             id = Guid.NewGuid().ToString("N"),
@@ -72,13 +75,16 @@ public sealed class NotifyBus
     }
 
     public Decision AskDecision(string file, string detection, CancellationToken ct,
-        int timeoutSec = 120, string process = "", string source = "")
+        int timeoutSec = 120, string process = "", string source = "", bool behaviour = false,
+        bool canAllow = false)
     {
         string id = Guid.NewGuid().ToString("N");
         Append(new
         {
             id,
             mode = "ask",
+            behaviour,
+            allow = canAllow,
             file,
             name = Path.GetFileName(file),
             detection,
@@ -88,10 +94,11 @@ public sealed class NotifyBus
         });
 
         var decisionPath = Path.Combine(DecisionsDir, id + ".json");
-        var deadline = DateTime.UtcNow.AddSeconds(timeoutSec);
+        long deadline = Environment.TickCount64 + timeoutSec * 1000L;
 
-        while (DateTime.UtcNow < deadline && !ct.IsCancellationRequested)
+        while (Environment.TickCount64 < deadline)
         {
+            ct.ThrowIfCancellationRequested();
             try
             {
                 if (File.Exists(decisionPath))
@@ -101,15 +108,21 @@ public sealed class NotifyBus
                     using var doc = JsonDocument.Parse(raw);
                     var act = doc.RootElement.TryGetProperty("action", out var a)
                         ? a.GetString() : null;
-                    return string.Equals(act, "delete", StringComparison.OrdinalIgnoreCase)
-                        ? Decision.Delete : Decision.Quarantine;
+                    return act?.ToLowerInvariant() switch
+                    {
+                        "delete" => Decision.Delete,
+                        "ignore" => Decision.Ignore,
+                        "block"  => Decision.Block,
+                        "allow"  => Decision.Allow,
+                        _        => Decision.Quarantine,
+                    };
                 }
             }
             catch { }
             Thread.Sleep(400);
         }
 
-        return Decision.Quarantine;
+        return Decision.NoAnswer;
     }
 
     private void Append(object ev)

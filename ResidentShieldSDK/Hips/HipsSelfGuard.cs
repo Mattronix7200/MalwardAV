@@ -43,10 +43,26 @@ public static class HipsSelfGuard
         return false;
     }
 
+    private static readonly object _announcedLock = new();
+    private static readonly List<(string Fragment, DateTime Until)> _announced = new();
+
+    public static void AnnounceCommand(string fragment, TimeSpan validFor)
+    {
+        if (string.IsNullOrWhiteSpace(fragment)) return;
+        lock (_announcedLock)
+        {
+            _announced.RemoveAll(a => a.Until < DateTime.UtcNow);
+            _announced.Add((fragment.ToLowerInvariant(), DateTime.UtcNow + validFor));
+        }
+    }
+
     public static bool IsOwnCommand(string? commandLine)
     {
         if (string.IsNullOrWhiteSpace(commandLine)) return false;
         var c = commandLine.ToLowerInvariant();
+
+        lock (_announcedLock)
+            if (_announced.Any(a => a.Until >= DateTime.UtcNow && c.Contains(a.Fragment))) return true;
 
         if (OwnTaskNames.Any(t => c.Contains(t.ToLowerInvariant()))) return true;
 

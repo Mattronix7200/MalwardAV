@@ -1,4 +1,6 @@
-﻿using Malward.ResidentShield.Vdeb;
+﻿using Malward.Engine.Util;
+using Malward.Engine.Vdeb;
+using VdebReader = Malward.ResidentShield.Vdeb.VdebReader;
 
 namespace Malward.ResidentShield;
 
@@ -14,7 +16,7 @@ public sealed class VpsLookup : IDisposable
     private DateTime    _readerModTime;
     private readonly object _lock = new();
 
-    private readonly HashOverlay _overlay = new(HashOverlay.DataDirPath("vps-overlay.txt"));
+    private readonly HashOverlay _overlay = new(Paths.DataDir, StreamlinePack.Threats);
 
     public VpsLookup(string? explicitPath = null)
     {

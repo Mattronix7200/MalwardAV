@@ -6,10 +6,8 @@ namespace Malward.ResidentShield;
 
 public static class InstallFolderGuard
 {
-    private const string SidSystem = "*S-1-5-18";      
-    private const string SidAdmins = "*S-1-5-32-544";  
-    private const string SidUsers  = "*S-1-5-32-545";
-    private const string SidAuthUsers = "*S-1-5-11";  
+    private const string SidSystem = "*S-1-5-18";
+    private const string SidAdmins = "*S-1-5-32-544";
     private const string SidEveryone = "S-1-1-0";
 
     private static string MarkerPath => Path.Combine(
@@ -62,16 +60,29 @@ public static class InstallFolderGuard
         {
             var dir = ProgramDataDir;
             Directory.CreateDirectory(dir);
-            if (!IsGuarded(dir))
+            if (!ProgramDataLocked(dir, out var why))
             {
+                Log.Warn("Guard", $"Data folder permissions need repair ({why}) — locking it.");
                 var (ok, detail) = ApplyProgramData(dir);
-                if (ok) Log.Info("Guard", $"Data folder locked against writes and deletion: {dir}");
-                else Log.Warn("Guard", $"Failed to lock the data folder: {detail}");
+                if (ok) Log.Info("Guard", $"Data folder locked against writes and deletion: {dir} ({detail})");
+                else Log.Alert("Guard", $"Failed to lock the data folder: {detail}");
             }
             EnsureSensitiveApplied();
             EnsureInbox();
         }
         catch (Exception ex) { Log.Warn("Guard", ex.Message); }
+    }
+
+    private static bool ProgramDataLocked(string dir, out string reason)
+    {
+        if (!IsGuarded(dir)) { reason = "the root folder is not protected"; return false; }
+        return ProgramDataLock.IsLocked(out reason);
+    }
+
+    public static bool IsDataLocked()
+    {
+        try { return IsGuarded(ProgramDataDir) && ProgramDataLock.IsLocked(out _, dataOnly: true); }
+        catch { return false; }
     }
 
     public static void EnsureSensitiveApplied()
@@ -81,7 +92,7 @@ public static class InstallFolderGuard
             try
             {
                 Directory.CreateDirectory(dir);
-                if (IsSensitiveGuarded(dir)) continue;
+                if (IsSensitiveGuarded(dir) && !IsLink(dir)) continue;
 
                 var (ok, detail) = ApplySensitive(dir);
                 if (ok)
@@ -107,16 +118,15 @@ public static class InstallFolderGuard
             }
 
             var pd = ProgramDataDir;
-            if (Directory.Exists(pd) && !IsGuarded(pd))
+            if (Directory.Exists(pd) && !ProgramDataLocked(pd, out var why))
             {
                 var (ok, detail) = ApplyProgramData(pd);
-                Log.Warn("Guard", ok
-                    ? $"Data folder guard had been removed — restored: {pd}"
-                    : $"Data folder guard had been removed and could not be restored: {detail}");
+                if (ok) Log.Warn("Guard", $"Data folder guard had been removed ({why}) — restored: {pd} ({detail})");
+                else Log.Alert("Guard", $"Data folder guard had been removed ({why}) and could not be restored: {detail}");
             }
             foreach (var sensitive in SensitiveDirs())
             {
-                if (!Directory.Exists(sensitive) || IsSensitiveGuarded(sensitive)) continue;
+                if (!Directory.Exists(sensitive) || (IsSensitiveGuarded(sensitive) && !IsLink(sensitive))) continue;
                 var (sok, sdetail) = ApplySensitive(sensitive);
                 Log.Warn("Guard", sok
                     ? $"Permissions of {sensitive} had been changed — restored."
@@ -146,10 +156,13 @@ public static class InstallFolderGuard
     {
         try
         {
+            if (IsLink(dir)) return false;
             var acl = new DirectoryInfo(dir).GetAccessControl(
                 AccessControlSections.Access | AccessControlSections.Owner);
 
             if (!acl.AreAccessRulesProtected) return false;
+            var owner = acl.GetOwner(typeof(SecurityIdentifier))?.Value ?? "";
+            if (!Trusted(owner)) return false;
 
             bool denyPresent = false;
             foreach (FileSystemAccessRule rule in
@@ -159,6 +172,7 @@ public static class InstallFolderGuard
 
                 if (rule.AccessControlType == AccessControlType.Deny)
                 {
+                    if ((rule.FileSystemRights & FileSystemRights.WriteData) != 0) return false;
                     if (string.Equals(sid, SidEveryone, StringComparison.Ordinal)
                         && (rule.FileSystemRights & FileSystemRights.Delete) != 0)
                         denyPresent = true;
@@ -179,12 +193,15 @@ public static class InstallFolderGuard
 
     public static (bool ok, string detail) ApplySensitive(string dir)
     {
-        var (ok, detail) = WriteDacl(dir, FileSystemRights.FullControl, null);
-        if (!ok) return (false, detail);
+        if (IsProtectedSystemLocation(dir)) return (false, "refused: system location");
+        var outcome = ProgramDataLock.LockSensitive(dir, m => Log.Warn("Guard", m));
+        return (outcome.Ok, outcome.ToString());
+    }
 
-        ResetChildren(dir);
-        Icacls($"\"{dir}\" /setowner {SidSystem} /C /Q");
-        return (true, "");
+    private static bool IsLink(string path)
+    {
+        try { return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0; }
+        catch { return false; }
     }
 
     private const InheritanceFlags Both =
@@ -248,23 +265,18 @@ public static class InstallFolderGuard
 
     public static (bool ok, string detail) ApplyProgramData(string dir)
     {
-        var (ok, detail) = WriteDacl(dir, FileSystemRights.FullControl,
-                                     FileSystemRights.ReadAndExecute);
-        if (!ok) return (false, detail);
-
-        Icacls($"\"{dir}\" /setowner {SidSystem} /C /Q");
-
-        EnsureInbox();
-        return (true, "");
+        if (IsProtectedSystemLocation(dir)) return (false, "refused: system location");
+        var outcome = ProgramDataLock.LockProgramData(m => Log.Warn("Guard", m));
+        return (outcome.Ok, outcome.ToString());
     }
 
     public static void EnsureInbox()
     {
         try
         {
-            var inbox = InboxDir;
-            Directory.CreateDirectory(inbox);
-            Icacls($"\"{inbox}\" /grant {SidAuthUsers}:(OI)(CI)M /C /Q");
+            if (ProgramDataLock.IsInboxLocked(out _)) return;
+            var outcome = ProgramDataLock.LockInbox(m => Log.Warn("Guard", m));
+            if (!outcome.Ok) Log.Warn("Guard", $"inbox: {outcome}");
         }
         catch (Exception ex) { Log.Debug("Guard", $"inbox: {ex.Message}"); }
     }
@@ -326,6 +338,8 @@ public static class InstallFolderGuard
 
     public static (bool ok, string detail) Apply(string dir)
     {
+        if (IsLink(dir)) return (false, "refused: the folder is a link");
+        Icacls($"\"{dir}\" /setowner {SidSystem} /C /Q");
         var (ok, detail) = WriteDacl(dir, FileSystemRights.ReadAndExecute,
                                      FileSystemRights.ReadAndExecute);
         if (!ok) return (false, detail);
@@ -344,9 +358,6 @@ public static class InstallFolderGuard
             return (true, "");
         }
 
-        // Przejecie wlasnosci musi objac TAKZE pliki (/T): wlasciciel ma WRITE_DAC niezaleznie
-        // od listy uprawnien, a bez tego /reset nie ma prawa ruszyc ich ACL. Osobno zdejmowany
-        // jest wpis DENY dla Wszyscy, bo /reset na katalogu nie usuwa go z dzieci.
         Icacls($"\"{dir}\" /setowner {SidAdmins} /T /C /Q");
         Icacls($"\"{dir}\" /remove:d {SidEveryone} /T /C /Q");
         Icacls($"\"{dir}\" /grant {SidAdmins}:(OI)(CI)(F) /T /C /Q");
@@ -354,10 +365,8 @@ public static class InstallFolderGuard
         var (rc, o) = Icacls($"\"{dir}\" /reset /T /C /Q");
         Icacls($"\"{dir}\" /inheritance:e");
 
-        // Rozstrzyga zapis, nie kod wyjscia: icacls z /C konczy sie zerem takze wtedy, gdy
-        // pominal czesc plikow po bledzie.
         if (!CanWriteInto(dir))
-            return (false, rc != 0 ? o : $"{dir} nadal jest tylko do odczytu");
+            return (false, rc != 0 ? o : $"{dir} is still read-only");
 
         try { if (File.Exists(MarkerPath)) File.Delete(MarkerPath); } catch { }
         return (true, "");

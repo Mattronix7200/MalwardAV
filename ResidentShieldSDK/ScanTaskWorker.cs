@@ -27,7 +27,30 @@ public sealed class ScanTaskWorker : BackgroundService
     public ScanTaskWorker(ShieldConfig config) => _config = config;
 
     private sealed record Request(string Id, List<string> Targets, int Parallelism,
-                                  string? Profile = null, string? Plan = null);
+                                  string? Profile = null, string? PlanJson = null);
+
+    private static readonly TimeSpan TrustCheckInterval = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan UntrustedAlertInterval = TimeSpan.FromMinutes(10);
+    private DateTime _trustCheckedUtc = DateTime.MinValue;
+    private DateTime _untrustedAlertUtc = DateTime.MinValue;
+    private bool _dataTrusted;
+
+    private bool DataDirTrusted()
+    {
+        var now = DateTime.UtcNow;
+        if (now - _trustCheckedUtc >= TrustCheckInterval)
+        {
+            _trustCheckedUtc = now;
+            _dataTrusted = InstallFolderGuard.IsDataLocked();
+        }
+        if (!_dataTrusted && now - _untrustedAlertUtc >= UntrustedAlertInterval)
+        {
+            _untrustedAlertUtc = now;
+            Log.Alert("ScanTask", "Scan requests are ignored: the data folder can be modified by "
+                                  + "non-administrators. The interface scans in its own process instead.");
+        }
+        return _dataTrusted;
+    }
 
     private static readonly TimeSpan TrimInterval = TimeSpan.FromMinutes(5);
     private DateTime _lastTrim = DateTime.UtcNow;
@@ -69,8 +92,18 @@ public sealed class ScanTaskWorker : BackgroundService
     {
         if (!File.Exists(RequestPath)) return;
 
-        var req = ReadRequest();
+        if (!DataDirTrusted())
+        {
+            try { File.Delete(RequestPath); } catch { }
+            return;
+        }
+
+        string? json = null;
+        try { json = File.ReadAllText(RequestPath); } catch { }
         try { File.Delete(RequestPath); } catch { }
+        if (json == null) return;
+
+        var req = ParseIncoming(json);
         if (req == null) return;
 
         var queued = new System.Text.Json.Nodes.JsonObject
@@ -83,7 +116,7 @@ public sealed class ScanTaskWorker : BackgroundService
         foreach (var t in req.Targets) targets.Add(t);
         queued["targets"] = targets;
         if (!string.IsNullOrEmpty(req.Profile)) queued["profile"] = req.Profile;
-        if (!string.IsNullOrEmpty(req.Plan)) queued["plan"] = req.Plan;
+        if (!string.IsNullOrEmpty(req.PlanJson)) queued["planJson"] = req.PlanJson;
 
         try
         {
@@ -128,35 +161,99 @@ public sealed class ScanTaskWorker : BackgroundService
 
     private static Request? ReadQueued(string path)
     {
-        try { return ParseRequest(File.ReadAllText(path)); }
+        try
+        {
+            if (System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(path))
+                is not System.Text.Json.Nodes.JsonObject o) return null;
+            var id = StringOf(o["id"]);
+            if (!ScanRequestPolicy.IsValidId(id)) return null;
+
+            var targets = new List<string>();
+            if (o["targets"] is System.Text.Json.Nodes.JsonArray arr)
+                foreach (var t in arr)
+                    if (StringOf(t) is { Length: > 0 } s) targets.Add(s);
+
+            int par = 0;
+            try { par = o["parallelism"]?.GetValue<int>() ?? 0; } catch { }
+            var profile = ScanRequestPolicy.AcceptedProfile(StringOf(o["profile"]));
+            var planJson = StringOf(o["planJson"]);
+
+            if (targets.Count == 0 && profile == null && string.IsNullOrEmpty(planJson)) return null;
+            return new Request(id!, targets, ScanRequestPolicy.ClampParallelism(par), profile, planJson);
+        }
         catch { return null; }
     }
 
-    private static Request? ReadRequest()
-    {
-        try { return ParseRequest(File.ReadAllText(RequestPath)); }
-        catch { return null; }
-    }
+    private static string? StringOf(System.Text.Json.Nodes.JsonNode? node)
+        => node is System.Text.Json.Nodes.JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
 
-    private static Request? ParseRequest(string json)
+    private static Request? ParseIncoming(string json)
     {
-        var node = System.Text.Json.Nodes.JsonNode.Parse(json);
-        if (node == null) return null;
-        var id = node["id"]?.GetValue<string>() ?? Guid.NewGuid().ToString("N");
+        System.Text.Json.Nodes.JsonObject? o;
+        try { o = System.Text.Json.Nodes.JsonNode.Parse(json) as System.Text.Json.Nodes.JsonObject; }
+        catch { o = null; }
+        if (o == null)
+        {
+            Log.Warn("ScanTask", "Rejected a scan request that is not a JSON object.");
+            return null;
+        }
+
+        var id = StringOf(o["id"]);
+        if (string.IsNullOrEmpty(id)) id = Guid.NewGuid().ToString("N")[..12];
+        else if (!ScanRequestPolicy.IsValidId(id))
+        {
+            Log.Alert("ScanTask", "Rejected a scan request with an invalid id "
+                                  + "(only letters, digits, '-' and '_' are allowed, at most 64 characters).");
+            return null;
+        }
+
         var targets = new List<string>();
-        if (node["targets"] is System.Text.Json.Nodes.JsonArray arr)
+        if (o["targets"] is System.Text.Json.Nodes.JsonArray arr)
             foreach (var t in arr)
             {
-                var v = t?.GetValue<string>();
-                if (!string.IsNullOrWhiteSpace(v)) targets.Add(v!);
+                var raw = StringOf(t);
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+                if (targets.Count >= ScanRequestPolicy.MaxTargets) break;
+                if (ScanRequestPolicy.TryNormalizeTarget(raw, out var normalized, out var why))
+                    targets.Add(normalized);
+                else
+                    Log.Warn("ScanTask", $"Scan {id}: target rejected — {raw}: {why}.");
             }
-        int par = node["parallelism"]?.GetValue<int>() ?? 0;
-        var profile = node["profile"]?.GetValue<string>();
-        var plan = node["plan"]?.GetValue<string>();
 
-        if (targets.Count == 0 && string.IsNullOrEmpty(profile) && string.IsNullOrEmpty(plan))
+        var profile = ScanRequestPolicy.AcceptedProfile(StringOf(o["profile"]));
+
+        string? planJson = null;
+        var planRaw = StringOf(o["plan"]);
+        if (!string.IsNullOrEmpty(planRaw))
+        {
+            var planPath = ScanRequestPolicy.AcceptedPlanPath(planRaw, DataDir);
+            if (planPath == null)
+                Log.Warn("ScanTask", $"Scan {id}: plan rejected — it must be a scan-plan-*.json file "
+                                     + $"in the data folder: {planRaw}");
+            else
+            {
+                try
+                {
+                    var plan = ScanRequestPolicy.SanitizePlan(File.ReadAllText(planPath),
+                        why => Log.Warn("ScanTask", $"Scan {id}: plan folder rejected — {why}."));
+                    bool named = plan?["name"]?.GetValue<string>() is "quick" or "full";
+                    if (plan != null && (named || ScanRequestPolicy.FolderPaths(plan).Count > 0))
+                        planJson = plan.ToJsonString();
+                }
+                catch (Exception ex) { Log.Warn("ScanTask", $"Scan {id}: plan could not be read: {ex.Message}"); }
+                try { File.Delete(planPath); } catch { }
+            }
+        }
+
+        int par = 0;
+        try { par = o["parallelism"]?.GetValue<int>() ?? 0; } catch { }
+
+        if (targets.Count == 0 && profile == null && planJson == null)
+        {
+            Log.Warn("ScanTask", $"Scan {id} rejected: nothing valid to scan.");
             return null;
-        return new Request(id, targets, par, profile, plan);
+        }
+        return new Request(id, targets, ScanRequestPolicy.ClampParallelism(par), profile, planJson);
     }
 
     private List<string> BuildArguments(Request req, out string? planFile)
@@ -164,11 +261,23 @@ public sealed class ScanTaskWorker : BackgroundService
         planFile = null;
         var args = new List<string> { "scan" };
 
-        if (!string.IsNullOrEmpty(req.Plan))
+        if (!string.IsNullOrEmpty(req.PlanJson))
         {
-            if (req.Targets.Count > 0) args.Add(req.Targets[0]);
+            planFile = Path.Combine(DataDir, $"scan-{req.Id}.plan.json");
+            File.WriteAllText(planFile, req.PlanJson);
+            string? first = req.Targets.Count > 0 ? req.Targets[0] : null;
+            if (first == null)
+            {
+                try
+                {
+                    if (System.Text.Json.Nodes.JsonNode.Parse(req.PlanJson) is System.Text.Json.Nodes.JsonObject p)
+                        first = ScanRequestPolicy.FolderPaths(p).FirstOrDefault();
+                }
+                catch { }
+            }
+            if (first != null) args.Add(first);
             args.Add("--plan");
-            args.Add(req.Plan!);
+            args.Add(planFile);
         }
         else if (!string.IsNullOrEmpty(req.Profile))
         {

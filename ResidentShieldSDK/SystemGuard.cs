@@ -83,9 +83,35 @@ public static class SystemGuard
 
             if (MalwardInstallDir.Length > 1 && Under(path, MalwardInstallDir)) return true;
             var name = Path.GetFileName(path);
-            return !string.IsNullOrEmpty(name) && OwnBinaries.Contains(name);
+            if (!string.IsNullOrEmpty(name) && OwnBinaries.Contains(name) && IsCopyOfInstalled(path, name)) return true;
+            return Malward.Engine.Util.SystemFileCheck.IsMalwardFile(path);
         }
         catch { return false; }
+    }
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long Size, DateTime Written, bool Same)> _copies =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    private static bool IsCopyOfInstalled(string path, string name)
+    {
+        if (path.IndexOfAny(Separators) < 0) return true;
+        var file = new FileInfo(path);
+        var installed = new FileInfo(MalwardInstallDir + name);
+        if (!file.Exists || !installed.Exists || file.Length != installed.Length) return false;
+        if (_copies.TryGetValue(path, out var known) && known.Size == file.Length && known.Written == file.LastWriteTimeUtc)
+            return known.Same;
+        bool same = HashOf(path).AsSpan().SequenceEqual(HashOf(installed.FullName));
+        if (_copies.Count > 256) _copies.Clear();
+        _copies[path] = (file.Length, file.LastWriteTimeUtc, same);
+        return same;
+    }
+
+    private static readonly char[] Separators = { '\\', '/' };
+
+    public static byte[] HashOf(string path)
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        return System.Security.Cryptography.SHA256.HashData(stream);
     }
 
     private static readonly Malward.Engine.Util.VulnerableDriverList _byodList =
@@ -95,7 +121,7 @@ public static class SystemGuard
     {
         try
         {
-            using var stream = File.OpenRead(path);
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             using var sha = System.Security.Cryptography.SHA256.Create();
             var hash = Convert.ToHexString(sha.ComputeHash(stream)).ToLowerInvariant();
             return _byodList.Match(hash, null) != null;
@@ -118,11 +144,17 @@ public static class SystemGuard
     public static bool IsCriticalProcess(int pid, string name, string imagePath)
     {
         if (pid <= 4) return true;
-        if (string.IsNullOrEmpty(name)) return false;
+        if (string.IsNullOrEmpty(name) || !CriticalProcesses.Contains(StripExe(name))) return false;
+        return string.IsNullOrEmpty(imagePath) || !imagePath.Contains('\\') || InSystemFolder(imagePath);
+    }
 
-        if (CriticalProcesses.Contains(StripExe(name))) return true;
+    private static readonly string[] SystemFolders = { WinDir, WinDir + @"\System32", WinDir + @"\SysWOW64" };
 
-        return false;
+    public static bool InSystemFolder(string imagePath)
+    {
+        string folder = Path.GetDirectoryName(imagePath) ?? "";
+        return SystemFolders.Contains(folder, StringComparer.OrdinalIgnoreCase)
+            || Under(imagePath, WinDir + @"\WinSxS") || Under(imagePath, WinDir + @"\SystemApps");
     }
 
     public static IEnumerable<string> FilterActionable(IEnumerable<string> paths)

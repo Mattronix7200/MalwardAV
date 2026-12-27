@@ -168,6 +168,12 @@ public static class HipsRules
             "AnonymisedC2", Mode.Block),
         new("act.chain", Category.Action, "", "",
             "SuspiciousChain"),
+        new("act.data_theft", Category.Action, "", "",
+            Rules.SecretsMonitor.Theft, Mode.Block),
+        new("act.secret_access", Category.Action, "", "",
+            Rules.SecretsMonitor.Access, Mode.Block),
+        new("act.keylogger", Category.Action, "", "",
+            Rules.KeyboardMonitor.Category, Mode.Block),
     };
 
     private static readonly Rule[] ProcessRules =

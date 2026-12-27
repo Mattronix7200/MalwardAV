@@ -19,6 +19,9 @@ internal static class Program
 
         if (!IsElevated()) return 2;
 
+        InstallFolderGuard.EnsureApplied();
+        InstallFolderGuard.EnsureProgramDataApplied();
+
         ShieldConfig config;
         try { config = ShieldConfig.Load(null); }
         catch { return 2; }
@@ -28,8 +31,7 @@ internal static class Program
 
         try { if (SelfDefense.HardenCurrentProcess()) Log.Info("Shield", "Process self-defense active (deny-terminate)."); } catch { }
 
-        InstallFolderGuard.EnsureApplied();
-        InstallFolderGuard.EnsureProgramDataApplied();
+        _ = Task.Run(() => { try { ThreatHandler.ProcessDeferredRemovals(); } catch { } });
 
         Hips.HipsRules.MarkWired(Hips.HipsFileWatcher.Detectors);
         Hips.HipsRules.MarkWired(Hips.HipsRegistryWatcher.Detectors);

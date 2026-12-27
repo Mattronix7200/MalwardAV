@@ -5,6 +5,8 @@ namespace Malward.ResidentShield;
 
 public sealed class ProcessBombGuard
 {
+    public const string RestartDetection = "Behaviour.ThreatRestart";
+
     private const int BurstThreshold = 12;
 
     private static readonly TimeSpan BurstWindow = TimeSpan.FromSeconds(20);
@@ -20,13 +22,50 @@ public sealed class ProcessBombGuard
     private readonly ConcurrentDictionary<string, DateTimeOffset> _taintedPaths =
         new(StringComparer.OrdinalIgnoreCase);
 
+    private readonly ConcurrentDictionary<string, (long Size, DateTime Written, DateTimeOffset When)> _stoppedPrograms =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    private readonly ConcurrentDictionary<long, ConcurrentDictionary<string, byte>> _stoppedContents = new();
+
+    public void NoteStopped(string? path)
+    {
+        if (string.IsNullOrEmpty(path) || SystemGuard.IsTrustedImage(path)) return;
+        if (VersionOf(path) is not { } version) return;
+        _stoppedPrograms[path] = (version.Size, version.Written, DateTimeOffset.UtcNow);
+        try { _stoppedContents.GetOrAdd(version.Size, _ => new())[Convert.ToHexString(SystemGuard.HashOf(path))] = 0; }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
+    private bool WasStopped(string path)
+    {
+        if (_excluded(path) || VersionOf(path) is not { } version) return false;
+        if (_stoppedPrograms.TryGetValue(path, out var stopped) && version.Size == stopped.Size && version.Written == stopped.Written)
+            return true;
+        if (!_stoppedContents.TryGetValue(version.Size, out var contents)) return false;
+        try { return contents.ContainsKey(Convert.ToHexString(SystemGuard.HashOf(path))); }
+        catch { return false; }
+    }
+
+    private static (long Size, DateTime Written)? VersionOf(string path)
+    {
+        try { return new FileInfo(path) is { Exists: true } file ? (file.Length, file.LastWriteTimeUtc) : null; }
+        catch { return null; }
+    }
+
     private readonly ConcurrentDictionary<int, List<DateTimeOffset>> _spawns = new();
 
     private readonly ConcurrentDictionary<int, DateTimeOffset> _reported = new();
 
     private readonly ProcessTracker _tracker;
 
-    public ProcessBombGuard(ProcessTracker tracker) => _tracker = tracker;
+    private readonly Func<string?, bool> _excluded;
+
+    public ProcessBombGuard(ProcessTracker tracker, Func<string?, bool>? excluded = null)
+    {
+        _tracker = tracker;
+        _excluded = excluded ?? (_ => false);
+    }
 
     public void MarkThreat(int pid, string? imagePath, string reason)
     {
@@ -34,7 +73,7 @@ public sealed class ProcessBombGuard
         _tainted[pid] = new TaintMark(reason, now, pid);
         if (!string.IsNullOrWhiteSpace(imagePath))
         {
-            _taintedPaths[imagePath] = now;
+            TaintPath(imagePath, now);
 
             try
             {
@@ -61,6 +100,14 @@ public sealed class ProcessBombGuard
 
             if (SystemGuard.IsOwnComponent(proc.ImagePath)) return Verdict.Pass;
             if (Hips.HipsSelfGuard.IsOwnProcessTree(proc.Pid)) return Verdict.Pass;
+            if (_excluded(proc.ImagePath)) return Verdict.Pass;
+
+            if (!_stoppedPrograms.IsEmpty && WasStopped(ProgramIdentity.SubjectOf(proc)))
+            {
+                MarkTaint(proc, proc.Pid, now);
+                return new Verdict(true, RestartDetection,
+                    Loc.T("Program zatrzymany wcześniej jako zagrożenie uruchomił się ponownie"), KillLineage: false);
+            }
 
             bool zaufany = Hips.HipsTrust.IsTrustedProgram(proc.ImagePath)
                            && !Hips.HipsTrust.InUserWritableArea(proc.ImagePath);
@@ -141,7 +188,8 @@ public sealed class ProcessBombGuard
             {
                 var dir = Path.GetDirectoryName(proc.ImagePath);
                 if (!string.IsNullOrEmpty(dir)
-                    && _taintedPaths.ContainsKey(dir + Path.DirectorySeparatorChar))
+                    && _taintedPaths.ContainsKey(dir + Path.DirectorySeparatorChar)
+                    && !(IsSharedFolder(dir) && Hips.HipsTrust.IsTrustedProgram(proc.ImagePath)))
                     return (true, proc.Pid, Loc.T("program z katalogu powiązanego z wykrytym zagrożeniem"));
             }
             catch { }
@@ -150,13 +198,31 @@ public sealed class ProcessBombGuard
         int pid = proc.ParentPid;
         for (int i = 0; i < 8 && pid > 4; i++)
         {
-            if (_tainted.TryGetValue(pid, out var t))
+            if (_excluded(_tracker.GetProcess(pid)?.ImagePath)) break;
+            if (_tainted.TryGetValue(pid, out var t) && !_tracker.WasReplaced(pid, t.When))
                 return (true, t.RootPid, t.Reason);
             var p = _tracker.GetProcess(pid);
             if (p == null) break;
             pid = p.ParentPid;
         }
         return (false, proc.Pid, "");
+    }
+
+    private void TaintPath(string path, DateTimeOffset now)
+    {
+        if (Hips.HipsTrust.InUserWritableArea(path) || !Hips.HipsTrust.IsTrustedProgram(path))
+            _taintedPaths[path] = now;
+    }
+
+    private static readonly HashSet<string> SharedFolderNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Downloads", "Desktop", "Documents", "Temp", "Tmp", "Pobrane", "Pulpit", "Dokumenty",
+    };
+
+    private static bool IsSharedFolder(string directory)
+    {
+        var name = Path.GetFileName(directory.TrimEnd('\\'));
+        return name.Length == 0 || name.EndsWith(':') || SharedFolderNames.Contains(name);
     }
 
     private int LineageRoot(ProcessInfo proc)
@@ -176,7 +242,7 @@ public sealed class ProcessBombGuard
     {
         _tainted[proc.Pid] = new TaintMark(Loc.T("potomek zagrożenia"), now, rootPid);
         if (!string.IsNullOrWhiteSpace(proc.ImagePath))
-            _taintedPaths[proc.ImagePath] = now;
+            TaintPath(proc.ImagePath, now);
     }
 
     private int RecordSpawn(int rootPid, DateTimeOffset now)
@@ -221,6 +287,8 @@ public sealed class ProcessBombGuard
             if (now - kv.Value.When > TaintTtl) _tainted.TryRemove(kv.Key, out _);
         foreach (var kv in _taintedPaths)
             if (now - kv.Value > TaintTtl) _taintedPaths.TryRemove(kv.Key, out _);
+        foreach (var kv in _stoppedPrograms)
+            if (now - kv.Value.When > TaintTtl) _stoppedPrograms.TryRemove(kv.Key, out _);
         foreach (var kv in _spawns)
         {
             lock (kv.Value)

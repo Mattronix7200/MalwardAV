@@ -8,6 +8,8 @@ public enum ScanEventKind
     FileModified,
     ProcessStarted,
     ManualScan,
+    FileOpened,
+    LaunchTarget,
 }
 
 public sealed record ScanEvent(

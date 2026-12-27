@@ -31,6 +31,7 @@ public sealed class ShieldService : IAsyncDisposable
     private Timer?                    _folderGuard;
 
     private readonly CancellationTokenSource _cts = new();
+    private readonly BehaviorResponder _responder;
 
     private readonly Channel<ScanEvent> _priority;
     private readonly Channel<ScanEvent> _normal;
@@ -50,11 +51,15 @@ public sealed class ShieldService : IAsyncDisposable
         _config   = config;
         _scanner  = new ScanEngine(config);
         _tracker  = new ProcessTracker();
-        _bombGuard = new ProcessBombGuard(_tracker);
+        _bombGuard = new ProcessBombGuard(_tracker, IsExcludedImage);
         _rollback = new RollbackDb();
         _notify   = new Notifier();
         _handler  = new ThreatHandler(config, _rollback, _tracker, _notify);
         _handler.AttachBombGuard(_bombGuard);
+        _handler.TrustedProgram = _scanner.IsBehaviorTrusted;
+        _responder = new BehaviorResponder(config, _hips, _tracker, _handler,
+            (id, name, process, subject, text, action, fix) => _activity.ReportHips(id, name, process, subject, text, action, fix: fix),
+            _scanner.IsBehaviorTrusted, _cts.Token);
         _queue    = new ScanQueue(config.DedupWindowMs);
 
         _priority = Channel.CreateUnbounded<ScanEvent>(new UnboundedChannelOptions
@@ -78,7 +83,7 @@ public sealed class ShieldService : IAsyncDisposable
         BehaviorTrust.Apply(_hips.Tier, _config.BehaviorTrustSigned);
         Log.Info("Behavior", "Trust: " + BehaviorTrust.Describe(_hips.Tier));
         Hips.HipsConfig.KnownThreat = path => _scanner.QuickVerdict(path).Verdict == ScanVerdict.Threat;
-        Hips.HipsRequests.BehaviorBlock = BlockBehaviorOnRequest;
+        Hips.HipsRequests.BehaviorBlock = _responder.BlockOnRequest;
         Log.Info("Behavior", $"Behaviour monitor level: {_hips.LevelNow}");
         _activity.Start();
 
@@ -113,9 +118,9 @@ public sealed class ShieldService : IAsyncDisposable
 
         if (_config.ProcessMonitorEnabled)
         {
-            _etw = new EtwMonitor(_config, _tracker, _rollback, OnBehaviorAlert,
-                                  _config.BehaviorOnly ? null : OnFileEvent, _bombGuard,
-                                  (detector, path) => _hips.Decide(detector, path) != null);
+            _etw = new EtwMonitor(_config, _tracker, _rollback, _responder.Handle,
+                                  _config.BehaviorOnly ? OnLaunchOnlyEvent : OnFileEvent, _bombGuard,
+                                  _hips.Covers);
             _etw.Start(ct);
 
             if (!_config.BehaviorOnly)
@@ -124,6 +129,8 @@ public sealed class ShieldService : IAsyncDisposable
                 _wmi.Start();
             }
         }
+
+        if (_config.ProcessMonitorEnabled) _ = Task.Run(() => CheckRunningProgramsAsync(ct), ct);
 
         if (!_config.BehaviorOnly)
         {
@@ -147,7 +154,9 @@ public sealed class ShieldService : IAsyncDisposable
         if (_config.AutoScanOnStartup)
             EnqueueSystemScan();
 
-        Log.Info("Shield", "Resident protection active.");
+        Log.Info("Shield", _config.BehaviorOnly
+            ? "Resident protection active (behaviour only: launched programs are checked against the databases)."
+            : $"Resident protection active (file scan trigger: {_config.ScanTrigger}).");
     }
 
     public async Task StopAsync()
@@ -197,6 +206,8 @@ public sealed class ShieldService : IAsyncDisposable
             }
 
             bool behaviorOnly = _config.BehaviorOnly;
+            if (!string.Equals(fresh.ScanTrigger, _config.ScanTrigger, StringComparison.OrdinalIgnoreCase))
+                Log.Info("Shield", $"File scan trigger: {_config.ScanTrigger} -> {fresh.ScanTrigger}");
             _config.CopyFrom(fresh);
             _config.BehaviorOnly = behaviorOnly;
             BehaviorTrust.Apply(_hips.Tier, _config.BehaviorTrustSigned);
@@ -270,22 +281,144 @@ public sealed class ShieldService : IAsyncDisposable
         catch (Exception ex) { Log.Debug("HIPS", ex.Message); }
     }
 
+    private bool IgnoredPath(string path)
+    {
+        if (OwnBinaryNames.Contains(Path.GetFileName(path)) || SystemGuard.IsOwnComponent(path))
+            return true;
+
+        return _config.IsExcluded(path) || IsDotNetRuntimeFile(path);
+    }
+
+    private bool TriggerAllows(ScanEventKind kind) => kind switch
+    {
+        ScanEventKind.FileCreated or ScanEventKind.FileModified => _config.ScanOnWrite,
+        ScanEventKind.FileOpened => _config.ScanOnRead,
+        _ => true,
+    };
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _openedVersions
+        = new(StringComparer.OrdinalIgnoreCase);
+
+    private bool FirstOpenOfVersion(string path)
+    {
+        try
+        {
+            var fi = new FileInfo(path);
+            if (!fi.Exists || fi.Length == 0) return false;
+            if (_openedVersions.Count > 20_000) _openedVersions.Clear();
+            return _openedVersions.TryAdd(path + "|" + fi.Length + "|" + fi.LastWriteTimeUtc.Ticks, 0);
+        }
+        catch { return false; }
+    }
+
+    private async Task CheckRunningProgramsAsync(CancellationToken ct)
+    {
+        try
+        {
+            await Task.Delay(TimeSpan.FromSeconds(5), ct);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            int found = 0;
+            foreach (var process in _tracker.AllProcesses.OrderByDescending(p => p.StartTime).ToArray())
+            {
+                string file = ScriptTargetFromCommandLine(process.CommandLine) is { } script && IsInterpreter(process.ImagePath)
+                    ? script : process.ImagePath;
+                if (process.Pid <= 4 || !file.Contains('\\') || SystemGuard.IsProtectedPath(file) || SystemGuard.IsOwnComponent(file)) continue;
+                if (IsExcludedImage(file) || !seen.Add(file) || !File.Exists(file)) continue;
+
+                if (_scanner.QuickVerdict(file).Verdict == ScanVerdict.Threat)
+                {
+                    found++;
+                    Log.Alert("Shield", $"PID {process.Pid} was already running when protection started and is a known threat: {file}");
+                    await LaunchTargetCheckAsync(process.Pid, new ScanEvent(ScanEventKind.LaunchTarget, file, process.Pid,
+                                                                            process.Name, DateTimeOffset.UtcNow));
+                }
+                await Task.Delay(30, ct);
+            }
+            Log.Info("Shield", $"Programs already running were checked: {seen.Count} file(s), {found} threat(s).");
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { Log.Warn("Shield", $"Checking running programs failed: {ex.Message}"); }
+    }
+
+    private void OnLaunchOnlyEvent(ScanEvent ev)
+    {
+        if (ev.Pid is not int pid || pid <= 0 || IgnoredPath(ev.FilePath)) return;
+
+        if (ev.Kind == ScanEventKind.ProcessStarted)
+        {
+            if (SystemGuard.IsProtectedPath(ev.FilePath) && !IsInterpreter(ev.FilePath)) return;
+            if (!File.Exists(ev.FilePath)) return;
+            if (!_procGateSeen.TryAdd(pid + "|" + ev.FilePath, Environment.TickCount64)) return;
+            if (_procGateSeen.Count > 512) PruneProcGate();
+
+            StartGate(pid, ev, launchOnly: true);
+        }
+        else if (ev.Kind == ScanEventKind.LaunchTarget)
+        {
+            if (CoveredByInterpreterGate(pid, ev.FilePath)) return;
+            _ = Task.Run(() => LaunchTargetCheckAsync(pid, ev));
+        }
+    }
+
+    private bool CoveredByInterpreterGate(int pid, string target)
+    {
+        try
+        {
+            var proc = _tracker.GetProcess(pid);
+            if (proc == null || !IsInterpreter(proc.ImagePath)) return false;
+            var script = ScriptTargetFromCommandLine(proc.CommandLine);
+            return script != null && string.Equals(script, target, StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
+
+    private async Task LaunchTargetCheckAsync(int pid, ScanEvent ev)
+    {
+        try
+        {
+            if (!File.Exists(ev.FilePath)) return;
+            var r = _scanner.QuickVerdict(ev.FilePath);
+            if (r.Verdict != ScanVerdict.Threat) return;
+
+            if (_scanner.CloudRescanActive)
+            {
+                ScanResult? confirmed = null;
+                try
+                {
+                    using var cts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+                    cts.CancelAfter(TimeSpan.FromSeconds(Math.Max(60, _config.ScanTimeoutSec)));
+                    confirmed = await _scanner.ScanAsync(ev.FilePath, cts.Token);
+                }
+                catch (OperationCanceledException) { }
+
+                if (confirmed?.Verdict == ScanVerdict.Clean)
+                {
+                    Log.Info("Gate", $"{Path.GetFileName(ev.FilePath)}: database hit not confirmed by the cloud — left alone.");
+                    return;
+                }
+                if (confirmed?.Verdict == ScanVerdict.Threat) r = confirmed;
+            }
+
+            Log.Alert("Gate", $"BLOCKED (behaviour-only launch check): {ev.ProcessName} runs {Path.GetFileName(ev.FilePath)} → {r.ThreatName}");
+            _activity.ReportScanned(ev.FilePath, "Threat", r.ThreatName, r.CloudChecked, stage: r.Detail);
+            await _handler.HandleAsync(r, pid, _cts.Token);
+        }
+        catch (Exception ex) { Log.Error("Gate", $"launch target {ev.FilePath}: {ex.Message}"); }
+    }
+
     private void OnFileEvent(ScanEvent ev)
     {
-        if (OwnBinaryNames.Contains(Path.GetFileName(ev.FilePath))
-            || SystemGuard.IsOwnComponent(ev.FilePath))
+        if (IgnoredPath(ev.FilePath))
             return;
 
-        var excl = _config.ExcludedPaths;
-        for (int i = 0; i < excl.Count; i++)
-            if (ev.FilePath.StartsWith(excl[i], StringComparison.OrdinalIgnoreCase))
-                return;
-
-        if (IsDotNetRuntimeFile(ev.FilePath))
-            return;
-
-        if (_hipsFiles != null && ev.Kind != ScanEventKind.ProcessStarted)
+        if (_hipsFiles != null && ev.Kind is not (ScanEventKind.ProcessStarted or ScanEventKind.FileOpened))
             _hipsFiles.Inspect(ev.FilePath);
+
+        if (!TriggerAllows(ev.Kind))
+            return;
+
+        if (ev.Kind == ScanEventKind.FileOpened && !FirstOpenOfVersion(ev.FilePath))
+            return;
 
         if (ev.Kind == ScanEventKind.ProcessStarted && ev.Pid is int pid && pid > 0
             && (!SystemGuard.IsProtectedPath(ev.FilePath) || IsInterpreter(ev.FilePath))
@@ -295,8 +428,7 @@ public sealed class ShieldService : IAsyncDisposable
                 return;
             if (_procGateSeen.Count > 512) PruneProcGate();
 
-            NativeProcess.Suspend(pid);
-            _ = Task.Run(() => QuickGateAsync(pid, ev));
+            StartGate(pid, ev, launchOnly: false);
             return;
         }
 
@@ -363,24 +495,33 @@ public sealed class ShieldService : IAsyncDisposable
             if (now - kv.Value > ProcGateWindowMs) _procGateSeen.TryRemove(kv.Key, out _);
     }
 
-    private static bool IsHardRansomSignal(string? category) => category switch
-    {
-        "Ransomware" or "RansomNote" or "EncryptionEntropy" or "RansomExtension"
-            or "ShadowCopyDeletion" or "RawDiskWrite" => true,
-        _ => false,
-    };
-
     private void Enqueue(ScanEvent ev)
     {
         if (!_queue.TryEnqueue(ev)) return;
-        if (ev.Kind == ScanEventKind.FileModified)
+        if (ev.Kind is ScanEventKind.FileModified or ScanEventKind.FileOpened)
             _normal.Writer.TryWrite(ev);
         else
             _priority.Writer.TryWrite(ev);
     }
 
-    private async Task QuickGateAsync(int pid, ScanEvent ev)
+    private void StartGate(int pid, ScanEvent ev, bool launchOnly)
     {
+        bool suspended = ProcessRuns(pid, ev.FilePath);
+        if (suspended) NativeProcess.Suspend(pid);
+        _ = Task.Run(() => QuickGateAsync(pid, ev, launchOnly, suspended));
+    }
+
+    private static bool ProcessRuns(int pid, string image)
+    {
+        try { return string.Equals(NativeProcess.GetImagePath(pid), image, StringComparison.OrdinalIgnoreCase); }
+        catch { return false; }
+    }
+
+    private async Task QuickGateAsync(int pid, ScanEvent ev, bool launchOnly, bool suspended)
+    {
+        void Release() { if (suspended) NativeProcess.Resume(pid); }
+        int? Target() => suspended || ProcessRuns(pid, ev.FilePath) ? pid : null;
+
         try
         {
             string subject = ev.FilePath;
@@ -389,14 +530,14 @@ public sealed class ShieldService : IAsyncDisposable
                 string cmd = "";
                 try { cmd = _tracker.GetProcess(pid)?.CommandLine ?? ""; } catch { }
                 var target = ScriptTargetFromCommandLine(cmd);
-                if (target != null && !SystemGuard.IsOwnComponent(target))
+                if (target != null && !IgnoredPath(target))
                 {
                     subject = target;
                     Log.Info("Gate", $"{Path.GetFileName(ev.FilePath)} launches: {target}");
                 }
                 else
                 {
-                    NativeProcess.Resume(pid);
+                    Release();
                     return;
                 }
             }
@@ -426,7 +567,7 @@ public sealed class ShieldService : IAsyncDisposable
                 if (confirmed?.Verdict == ScanVerdict.Clean)
                 {
                     Log.Info("Gate", $"{Path.GetFileName(subject)}: database hit not confirmed by the cloud — launch allowed.");
-                    NativeProcess.Resume(pid);
+                    Release();
                     return;
                 }
                 if (confirmed?.Verdict == ScanVerdict.Threat) r = confirmed;
@@ -435,11 +576,12 @@ public sealed class ShieldService : IAsyncDisposable
             if (r.Verdict == ScanVerdict.Threat)
             {
                 Log.Alert("Gate", $"BLOCKED before execution: {Path.GetFileName(subject)} → {r.ThreatName}");
-                await _handler.HandleAsync(r, pid, _cts.Token);
+                _activity.ReportScanned(subject, "Threat", r.ThreatName, r.CloudChecked, stage: r.Detail);
+                await _handler.HandleAsync(r, Target(), _cts.Token);
                 return;
             }
 
-            if (_config.PreLaunchAnalysis && ShouldDeepGate(subject))
+            if (!launchOnly && _config.PreLaunchAnalysis && ShouldDeepGate(subject))
             {
                 if (_config.Notifications)
                     _notify.Info("Analyzing launched file",
@@ -458,10 +600,11 @@ public sealed class ShieldService : IAsyncDisposable
                 if (full != null && full.Verdict is ScanVerdict.Threat or ScanVerdict.Suspicious)
                 {
                     Log.Alert("Gate", $"BLOCKED after full scan: {Path.GetFileName(subject)} → {full.ThreatName}");
-                    await _handler.HandleAsync(full, pid, _cts.Token);
+                    _activity.ReportScanned(subject, "Threat", full.ThreatName, full.CloudChecked, stage: full.Detail);
+                    await _handler.HandleAsync(full, Target(), _cts.Token);
                     return;
                 }
-                NativeProcess.Resume(pid);
+                Release();
 
                 if (full == null) Enqueue(ev);
                 return;
@@ -469,8 +612,8 @@ public sealed class ShieldService : IAsyncDisposable
         }
         catch (Exception ex) { Log.Error("Gate", $"{ev.FilePath}: {ex.Message}"); }
 
-        NativeProcess.Resume(pid);
-        Enqueue(ev);
+        Release();
+        if (!launchOnly) Enqueue(ev);
     }
 
     private static bool ShouldDeepGate(string path)
@@ -516,70 +659,7 @@ public sealed class ShieldService : IAsyncDisposable
 
     private bool IsExcludedImage(string? imagePath)
     {
-        if (string.IsNullOrEmpty(imagePath)) return false;
-        var excl = _config.ExcludedPaths;
-        for (int i = 0; i < excl.Count; i++)
-            if (imagePath.StartsWith(excl[i], StringComparison.OrdinalIgnoreCase)) return true;
-        return false;
-    }
-
-    private bool StrictProfile => _hips.Tier is "high" or "paranoic";
-
-    private bool HandleByLevel(BehaviorAlert alert, ProcessInfo proc)
-    {
-        string level = _hips.LevelNow;
-        if (level == "high")
-        {
-            if (!_hips.IsLearned(proc.ImagePath)) return false;
-            Log.Info("Behavior", $"Automatic rule (learned) for {proc.ImagePath}: {alert.Category} ignored.");
-            return true;
-        }
-
-        bool threat = Hips.HipsConfig.IsKnownThreat(proc.ImagePath);
-        if (level == "low" && !threat)
-        {
-            _hips.Learn(proc.ImagePath);
-            Log.Info("Behavior", $"Learning mode: {alert.Category} for PID {proc.Pid} ({proc.Name}) recorded, "
-                               + "no reaction.");
-            _activity.ReportHips("*", alert.Category, proc.Name, proc.ImagePath, alert.Description, "log");
-            return true;
-        }
-
-        if (level == "medium" && !threat && _hips.IsLearned(proc.ImagePath))
-        {
-            Log.Info("Behavior", $"Automatic rule (learned) for {proc.ImagePath}: {alert.Category} ignored.");
-            return true;
-        }
-
-        var fix = new System.Text.Json.Nodes.JsonObject
-        {
-            ["kind"] = "behavior",
-            ["pid"] = proc.Pid,
-            ["path"] = proc.ImagePath ?? "",
-            ["category"] = alert.Category,
-        };
-        _activity.ReportHips("*", alert.Category, proc.Name, proc.ImagePath, alert.Description, "ask", fix: fix);
-        Log.Alert("Behavior", $"{alert.Category} | PID {proc.Pid} ({proc.Name}) — asking the user "
-                            + $"(level: {level}{(threat ? ", known threat" : "")})");
-        _notify.Threat("Suspicious behavior detected", proc.ImagePath ?? "", alert.Category, AlertSeverity.Medium);
-        return true;
-    }
-
-    private bool BlockBehaviorOnRequest(int pid, string path, string category)
-    {
-        try
-        {
-            var proc = new ProcessInfo(pid, 0, Path.GetFileName(path), path, "", DateTimeOffset.UtcNow);
-            var alert = new BehaviorAlert(pid, Path.GetFileName(path), BehaviorSeverity.High, category,
-                                          "Blocked by the user from the question window");
-            _handler.HandleBehaviorAsync(alert, proc, _cts.Token).GetAwaiter().GetResult();
-            return true;
-        }
-        catch (Exception ex)
-        {
-            Log.Warn("Behavior", $"Blocking on request failed: {ex.Message}");
-            return false;
-        }
+        return _config.IsExcluded(imagePath) || _hips.IsAppExcepted(imagePath);
     }
 
     private void OnDangerousConnection(int pid, string processName, string imagePath,
@@ -589,114 +669,14 @@ public sealed class ShieldService : IAsyncDisposable
         if (pid <= 4 || pid == Environment.ProcessId) return;
         if (Hips.HipsSelfGuard.IsOwnProcessTree(pid)) return;
 
-        var proc = new ProcessInfo(pid, 0, processName, imagePath, "", DateTimeOffset.UtcNow);
+        var proc = _tracker.GetProcess(pid) is { } known
+                   && string.Equals(known.ImagePath, imagePath, StringComparison.OrdinalIgnoreCase)
+            ? known : new ProcessInfo(pid, 0, processName, imagePath, "", DateTimeOffset.UtcNow);
         var alert = new BehaviorAlert(pid, processName, BehaviorSeverity.High, detection,
             $"Connection to a known malicious address {remoteIp}:{remotePort} "
             + "from the malicious-address database");
 
-        OnBehaviorAlert(alert, proc);
-    }
-
-    private void OnBehaviorAlert(BehaviorAlert alert, ProcessInfo proc)
-    {
-        if (_hips.IsAppExcepted(proc.ImagePath))
-        {
-            Log.Info("Behavior", $"User rule for this application, alert ignored by every behaviour module: "
-                               + $"{alert.Category} PID {proc.Pid} ({proc.ImagePath})");
-            return;
-        }
-
-        if (IsExcludedImage(proc.ImagePath) && (!IsHardRansomSignal(alert.Category) || !StrictProfile))
-        {
-            Log.Info("Behavior", $"Excluded by the user, alert ignored: {alert.Category} PID {proc.Pid} ({proc.ImagePath})");
-            return;
-        }
-
-        Log.Alert("Behavior", $"[{alert.Severity}] {alert.Category} | PID {proc.Pid} " +
-            $"{proc.Name}: {alert.Description}");
-
-        var decision = _hips.Decide(alert.Category, proc.ImagePath);
-        if (decision is { } d)
-        {
-            if (d.Mode == Hips.HipsRules.Mode.Log)
-            {
-                Log.Info("HIPS", $"[{d.Rule.Name}] log only: PID {proc.Pid} ({proc.Name}) — {alert.Description}");
-                _activity.ReportHips(d.Rule.Id, d.Rule.Name, proc.Name, proc.ImagePath, alert.Description, "log");
-                return;
-            }
-            _activity.ReportHips(d.Rule.Id, d.Rule.Name, proc.Name, proc.ImagePath, alert.Description,
-                                 d.Mode == Hips.HipsRules.Mode.Block ? "block" : "ask");
-
-            if (d.Mode == Hips.HipsRules.Mode.Ask)
-            {
-                Log.Alert("HIPS", $"[{d.Rule.Name}] PID {proc.Pid} ({proc.Name}) — " +
-                    "reported (mode: ask, no automatic reaction)");
-                _notify.Threat("Suspicious behavior detected", proc.ImagePath, d.Rule.Name, AlertSeverity.Medium);
-                return;
-            }
-        }
-        else if (_hips.Enabled && Hips.HipsRules.ForDetector(alert.Category).Any())
-        {
-            Log.Debug("HIPS", $"Rule disabled by the user — skipping {alert.Category} for PID {proc.Pid}.");
-            return;
-        }
-
-        if (!IsHardRansomSignal(alert.Category) && HandleByLevel(alert, proc)) return;
-
-        // Tani podglad PRZED zamrozeniem. Zawieszenie i wznowienie procesu, ktory i tak
-        // okaze sie zaufany, potrafi rozwalic aktualizator w trakcie pobierania - a wlasnie
-        // tak wygladalo "Malward zamyka mi NVIDIA Update". Kosztowne sprawdzenie (hash,
-        // podpis) zostaje tam gdzie bylo: za zamrozeniem, dla procesow nieznanych.
-        var repFast = _tracker.GetReputation(proc.Pid, proc.ImagePath);
-        if (repFast is ProcRep.Whitelisted or ProcRep.SystemTrusted
-            && !IsHardRansomSignal(alert.Category))
-        {
-            Log.Info("Behavior", $"Alert {alert.Category} for PID {proc.Pid} ({proc.Name}) " +
-                                 $"— trusted program ({repFast}); not suspended.");
-            return;
-        }
-
-        try { NativeProcess.Suspend(proc.Pid); } catch { }
-
-        Task.Run(async () =>
-        {
-            try
-            {
-                var rep = repFast;
-                if (rep == ProcRep.Unknown)
-                {
-                    try { if (_scanner.IsBehaviorTrusted(proc.ImagePath)) rep = ProcRep.Whitelisted; }
-                    catch { }
-                }
-
-                if (rep is ProcRep.Whitelisted or ProcRep.SystemTrusted)
-                {
-                    if (!IsHardRansomSignal(alert.Category))
-                    {
-                        Log.Info("Behavior", $"Alert {alert.Category} for PID {proc.Pid} ({proc.Name}) " +
-                                             $"— trusted program ({rep}); NO automatic rollback of changes.");
-                        try { NativeProcess.Resume(proc.Pid); } catch { }
-                        return;
-                    }
-
-                    if (!StrictProfile)
-                    {
-                        Log.Info("Behavior", $"Alert {alert.Category} for PID {proc.Pid} ({proc.Name}) — " +
-                                             $"trusted program ({rep}); profile \"{_hips.Tier}\" lets it continue " +
-                                             "and waits for the scan verdict instead of reacting.");
-                        try { NativeProcess.Resume(proc.Pid); } catch { }
-                        return;
-                    }
-
-                    Log.Alert("Behavior", $"Alert {alert.Category} for PID {proc.Pid} ({proc.Name}) — " +
-                                          $"trusted program ({rep}), but the signal is hard → full reaction.");
-                }
-
-                await _handler.HandleBehaviorAsync(alert, proc, _cts.Token);
-            }
-            catch (OperationCanceledException) { }
-            catch (Exception ex) { Log.Error("Shield", $"Alert handling error: {ex.Message}"); }
-        });
+        _responder.Handle(alert, proc);
     }
 
     private async Task ScanWorkerAsync(CancellationToken ct)
@@ -747,7 +727,8 @@ public sealed class ShieldService : IAsyncDisposable
                 Log.Debug("Scan", $"{result.Verdict,-9} {Path.GetFileName(ev.FilePath)}");
 
             if (result.Verdict is ScanVerdict.Threat or ScanVerdict.Suspicious)
-                _ = Task.Run(() => _handler.HandleAsync(result, ev.Pid, ct), ct);
+                _ = Task.Run(() => _handler.HandleAsync(result,
+                    ev.Kind == ScanEventKind.FileOpened ? null : ev.Pid, ct), ct);
         }
         catch (OperationCanceledException) { }
         catch (Exception ex)

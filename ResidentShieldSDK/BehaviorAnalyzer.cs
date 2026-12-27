@@ -8,7 +8,10 @@ public sealed record BehaviorAlert(
     string           ProcessName,
     BehaviorSeverity Severity,
     string           Category,
-    string           Description);
+    string           Description,
+    bool             Command = false,
+    ProcessInfo?     Origin = null,
+    string?          CommandLine = null);
 
 public static class BehaviorAnalyzer
 {
@@ -40,6 +43,8 @@ public static class BehaviorAnalyzer
     {
         "svchost", "lsass", "csrss", "winlogon", "services",
         "explorer", "dwm", "wininit", "smss", "spoolsv", "taskhost", "taskhostw",
+        "runtimebroker", "sihost", "ctfmon", "dllhost", "conhost", "fontdrvhost", "searchindexer", "audiodg",
+        "wudfhost", "lsaiso", "logonui", "userinit", "securityhealthservice", "securityhealthsystray",
     };
 
     private static HashSet<string>? _lolBinNames;
@@ -47,7 +52,10 @@ public static class BehaviorAnalyzer
         _lolBinNames ??= new HashSet<string>(
             Malward.Engine.Data.SignatureStore.List("lolbin_names"), StringComparer.OrdinalIgnoreCase);
 
-    private static string[]? _ransomNotes, _ransomExts;
+    private static string[]? _ransomNotes, _commonNotes, _ransomExts;
+
+    private static string[] CommonNoteNames =>
+        _commonNotes ??= Malward.Engine.Data.SignatureStore.List("ransom_notes_common");
 
     private static string[] RansomNoteNames =>
         _ransomNotes ??= Malward.Engine.Data.SignatureStore.List("ransom_notes");
@@ -62,7 +70,24 @@ public static class BehaviorAnalyzer
         ".bat", ".cmd", ".lnk", ".jar", ".msi",
     };
 
+    private static readonly HashSet<string> ProgramExtensions = new(StringComparer.OrdinalIgnoreCase)
+        { ".exe", ".dll", ".sys", ".scr", ".com", ".cpl", ".ocx", ".drv", ".efi" };
+
     [ThreadStatic] private static ProcessTracker? _current;
+
+    public static bool IsSevere(string? category) => category is "Ransomware" or "RansomNote" or "EncryptionEntropy"
+        or "RansomExtension" or "ShadowCopyDeletion" or "RawDiskWrite" or ProcessBombGuard.RestartDetection
+        or Rules.SecretsMonitor.Theft;
+
+    public const string CommandSignal = "command|";
+
+    public static bool IsConvincing(string? category) => category is "Malicious" or "ProcessInjection" or "MemoryPayload"
+        or "ProcessSpoofing" or Rules.SecretsMonitor.Access or Rules.KeyboardMonitor.Category;
+
+    public static int Urgency(BehaviorAlert alert)
+        => IsSevere(alert.Category) ? 0
+         : IsConvincing(alert.Category) ? 1
+         : alert.Severity == BehaviorSeverity.High ? 2 : 3;
 
     public static IReadOnlyList<BehaviorAlert> Analyze(ProcessTracker tracker, int pid, ShieldConfig cfg,
         bool viaTrustedTool = false)
@@ -83,19 +108,26 @@ public static class BehaviorAnalyzer
         CheckSecurityKeyModification(proc, changes, alerts, viaTrustedTool);
         CheckDefenseEvasionValues(proc, changes, alerts, viaTrustedTool);
         CheckProcessSpoofing(proc, alerts);
+        CheckInjectionHost(tracker, proc, alerts);
         CheckSuspiciousLolBinChain(tracker, proc, alerts);
         CheckChildProcessSpawning(tracker, proc, alerts);
         if (cfg.RansomwareDetect.VssDeleteHook)
             CheckShadowCopyActivity(proc, alerts);
-        CheckRansomware(tracker, proc, cfg, alerts);
-        CheckRansomNoteSignatures(tracker, proc, cfg, alerts);
-        CheckEncryptionEntropy(tracker, proc, cfg, alerts);
-        CheckRansomEncryptedExtension(tracker, proc, cfg, alerts);
+        if (viaTrustedTool || !IsTrustedProcess(proc))
+        {
+            CheckRansomware(tracker, proc, changes, cfg, alerts, viaTrustedTool);
+            CheckRansomNoteSignatures(tracker, proc, cfg, alerts);
+            CheckEncryptionEntropy(tracker, proc, cfg, alerts);
+            CheckRansomEncryptedExtension(tracker, proc, cfg, alerts);
+        }
 
         CheckDiscoveryBurst(tracker, proc, alerts);
         CheckAnonymisedC2(tracker, proc, alerts);
 
         CheckReplication(proc, changes, cfg, alerts);
+        alerts.AddRange(tracker.GetSignals(pid).Select(s =>
+            new BehaviorAlert(proc.Pid, proc.Name, s.Severity, s.Category, s.Description,
+                              Command: s.Key.StartsWith(CommandSignal, StringComparison.Ordinal))));
 
         ComputeBehaviorScore(proc, cfg, alerts);
         }
@@ -179,7 +211,7 @@ public static class BehaviorAnalyzer
     {
         "shadow_tools", "shadow_phrases", "boot_tamper", "usn_tamper", "security_binaries",
         "defender_cmdlets", "defender_disable_switches", "defender_exclusion_switches",
-        "defense_evasion_values", "lolbin_names", "lolbin_abuse_pairs", "script_hosts",
+        "defense_evasion_values", "lolbin_names", "lolbin_abuse_pairs", "script_hosts", "injection_hosts",
         "interpreter_images", "download_tool_switches",
         "lolbin_download_tools", "lolbin_remote_tools",
         "miner_pool_markers", "miner_flags", "miner_wallet_flags", "anon_c2_tools",
@@ -187,7 +219,7 @@ public static class BehaviorAnalyzer
         "security_reg_keys", "autostart_reg_keys", "tamper_restore",
         "ifeo_debug_values", "ifeo_path_fragment",
         "shell_impersonation_names", "accessibility_legit_aliases",
-        "onhost_compilers",
+        "onhost_compilers", "ransom_notes_common",
     };
 
     public static IReadOnlyList<string> MissingSignatureKeys()
@@ -202,16 +234,17 @@ public static class BehaviorAnalyzer
         ProcessInfo proc, IReadOnlyList<ProcessChange> changes, List<BehaviorAlert> alerts)
     {
         if (IsTrustedOrReputable(proc)) return;
-        var writes = changes
+        string? written = changes
             .Where(c => c.Kind is ChangeKind.FileCreate or ChangeKind.FileModify)
             .Select(c => c.Location)
             .Where(p => SuspiciousWriteDirs.Any(d => p.StartsWith(d, StringComparison.OrdinalIgnoreCase)))
-            .Distinct().ToList();
-
-        if (writes.Count == 0) return;
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(FilesInspected)
+            .FirstOrDefault(p => ChangedDuring(proc, p));
+        if (written == null) return;
 
         alerts.Add(new BehaviorAlert(proc.Pid, proc.Name, BehaviorSeverity.Medium, "SuspiciousWrite",
-            $"Zapis do chronionego katalogu: {writes[0]}"));
+            $"Zapis do chronionego katalogu: {written}"));
     }
 
     private static void CheckSecurityKeyModification(
@@ -259,16 +292,54 @@ public static class BehaviorAnalyzer
 
     private static void CheckProcessSpoofing(ProcessInfo proc, List<BehaviorAlert> alerts)
     {
-        if (!ProtectedProcessNames.Contains(proc.Name)) return;
+        if (!ProtectedProcessNames.Contains(StripExe(proc.Name))) return;
         if (string.IsNullOrEmpty(proc.ImagePath) || !proc.ImagePath.Contains('\\')) return;
 
-        string l = proc.ImagePath.ToLowerInvariant();
-        bool isSystem = l.Contains(@"windows\system32") || l.Contains(@"windows\syswow64")
-                     || l.Contains(@"windows\winsxs");
-
-        if (!isSystem)
+        if (!SystemGuard.InSystemFolder(proc.ImagePath))
             alerts.Add(new BehaviorAlert(proc.Pid, proc.Name, BehaviorSeverity.High, "ProcessSpoofing",
                 $"Proces \"{proc.Name}\" uruchomiony spoza System32: {proc.ImagePath}"));
+    }
+
+    private static HashSet<string>? _injectionHosts;
+    private static HashSet<string> InjectionHosts =>
+        _injectionHosts ??= new HashSet<string>(
+            Malward.Engine.Data.SignatureStore.List("injection_hosts"), StringComparer.OrdinalIgnoreCase);
+
+    private static void CheckInjectionHost(
+        ProcessTracker tracker, ProcessInfo proc, List<BehaviorAlert> alerts)
+    {
+        if (string.IsNullOrEmpty(proc.CommandLine)) return;
+        var (program, arguments) = SplitCommand(proc);
+        if (!program.Contains(@"\Microsoft.NET\Framework", StringComparison.OrdinalIgnoreCase)) return;
+        if (!InjectionHosts.Contains(StripExe(program[(program.LastIndexOf('\\') + 1)..]))) return;
+
+        var parent = tracker.GetProcess(proc.ParentPid);
+        if (parent == null || !parent.ImagePath.Contains('\\')) return;
+        if (SystemGuard.IsTrustedImage(parent.ImagePath) || IsTrustedOrReputable(parent)) return;
+
+        if (arguments.Length > 0
+            && !arguments.Trim('"').Equals(parent.ImagePath, StringComparison.OrdinalIgnoreCase)) return;
+
+        alerts.Add(new BehaviorAlert(proc.Pid, proc.Name, BehaviorSeverity.High, "ProcessInjection",
+            Loc.F("{0} uruchamia {1} bez polecenia (podstawienie kodu do procesu systemowego)",
+                  parent.Name, proc.Name)));
+    }
+
+    private static (string Program, string Arguments) SplitCommand(ProcessInfo proc)
+    {
+        string line = proc.CommandLine.Trim();
+        bool resolved = proc.ImagePath.Contains('\\');
+        if (line.StartsWith('"'))
+        {
+            int end = line.IndexOf('"', 1);
+            if (end < 0) return (resolved ? proc.ImagePath : line.Trim('"'), "");
+            return (resolved ? proc.ImagePath : line[1..end], line[(end + 1)..].Trim());
+        }
+        if (resolved && line.StartsWith(proc.ImagePath, StringComparison.OrdinalIgnoreCase))
+            return (proc.ImagePath, line[proc.ImagePath.Length..].Trim());
+        int space = line.IndexOf(' ');
+        string first = space < 0 ? line : line[..space];
+        return (resolved ? proc.ImagePath : first, space < 0 ? "" : line[(space + 1)..].Trim());
     }
 
     private static void CheckSuspiciousLolBinChain(
@@ -278,13 +349,20 @@ public static class BehaviorAnalyzer
         if (parent == null) return;
 
         string childBase = StripExe(proc.Name);
-        if (!LolBinNames.Contains(childBase)) return;
+        if (!LolBinNames.Contains(childBase) || RegistersInstalledLibrary(proc, childBase)) return;
 
         bool parentSuspicious = !IsTrustedPath(parent.ImagePath) || IsUserDocApp(parent.Name);
         if (parentSuspicious)
             alerts.Add(new BehaviorAlert(proc.Pid, proc.Name, BehaviorSeverity.Medium, "SuspiciousChain",
                 Loc.F("{0} → {1} (możliwe wykonanie/wstrzyknięcie kodu)", parent.Name, proc.Name)));
     }
+
+    private static bool RegistersInstalledLibrary(ProcessInfo proc, string tool)
+        => tool.Equals("regsvr32", StringComparison.OrdinalIgnoreCase)
+           && !proc.CommandLine.Contains("/i:", StringComparison.OrdinalIgnoreCase)
+           && !proc.CommandLine.Contains("scrobj", StringComparison.OrdinalIgnoreCase)
+           && LolBin.ExtractTargets(tool, proc.CommandLine).ToList() is { Count: > 0 } libraries
+           && libraries.All(Hips.HipsTrust.InProgramFiles);
 
     private static void CheckChildProcessSpawning(
         ProcessTracker tracker, ProcessInfo proc, List<BehaviorAlert> alerts)
@@ -310,88 +388,124 @@ public static class BehaviorAnalyzer
     }
 
     private static void CheckRansomware(
-        ProcessTracker tracker, ProcessInfo proc, ShieldConfig cfg, List<BehaviorAlert> alerts)
+        ProcessTracker tracker, ProcessInfo proc, IReadOnlyList<ProcessChange> changes, ShieldConfig cfg,
+        List<BehaviorAlert> alerts, bool viaTrustedTool)
     {
         if (!cfg.RansomwareDetect.MassRename) return;
-        if (IsTrustedProcess(proc)) return;
 
         int score = tracker.RansomwareScore(proc.Pid, cfg.RansomwareWindowMs);
-        if (score >= cfg.RansomwareFileThreshold)
-            alerts.Add(new BehaviorAlert(proc.Pid, proc.Name, BehaviorSeverity.High, "Ransomware",
-                Loc.F("Masowa modyfikacja plików: {0} plików w {1} ms", score, cfg.RansomwareWindowMs)));
+        if (score < cfg.RansomwareFileThreshold) return;
+        if (!DocumentsDamaged(changes, cfg.RansomwareDetect.EntropyThreshold)
+            && (viaTrustedTool || Hips.HipsTrust.TrustSignedInUserArea || !UserDocumentsWiped(changes, cfg))) return;
+
+        alerts.Add(new BehaviorAlert(proc.Pid, proc.Name, BehaviorSeverity.High, "Ransomware",
+            Loc.F("Masowa modyfikacja plików: {0} plików w {1} ms", score, cfg.RansomwareWindowMs)));
+    }
+
+    private static bool UserDocumentsWiped(IReadOnlyList<ProcessChange> changes, ShieldConfig cfg)
+    {
+        var since = DateTimeOffset.UtcNow.AddMilliseconds(-cfg.RansomwareWindowMs);
+        var own = changes.Where(c => c.Kind == ChangeKind.FileCreate).Select(c => c.Location)
+                         .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return changes.Where(c => c.Kind == ChangeKind.FileDelete && c.Timestamp >= since && !own.Contains(c.Location)
+                                  && EncryptedDocument.IsDocument(c.Location) && InUserFolders(c.Location))
+                      .Select(c => c.Location).Distinct(StringComparer.OrdinalIgnoreCase)
+                      .Count() >= cfg.RansomwareFileThreshold;
+    }
+
+    private static bool InUserFolders(string path)
+    {
+        var parts = path.Split('\\');
+        return parts.Length > 4 && parts[1].Equals("Users", StringComparison.OrdinalIgnoreCase)
+            && !parts[3].Equals("AppData", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static readonly TimeSpan SettledAfter = TimeSpan.FromSeconds(2);
+    private const int DamagedDocuments = 2;
+    private const int DocumentsInspected = 60;
+
+    private static bool DocumentsDamaged(IReadOnlyList<ProcessChange> changes, double threshold)
+    {
+        int damaged = 0, inspected = 0;
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = changes.Count - 1; i >= 0 && inspected < DocumentsInspected; i--)
+        {
+            string path = changes[i].Location;
+            if (changes[i].Kind is not (ChangeKind.FileModify or ChangeKind.FileDelete)) continue;
+            if (!EncryptedDocument.IsDocument(path) || !seen.Add(path)) continue;
+            if (_current?.ChangedByAnother(changes[i].Pid, path) == true) continue;
+            inspected++;
+            if (EncryptedDocument.IsDamaged(path, threshold) && ++damaged >= DamagedDocuments) return true;
+        }
+        return false;
     }
 
     private static void CheckRansomNoteSignatures(
         ProcessTracker tracker, ProcessInfo proc, ShieldConfig cfg, List<BehaviorAlert> alerts)
     {
         if (!cfg.RansomwareDetect.RansomNoteSignatures) return;
-        if (IsTrustedProcess(proc)) return;
 
         var changes = tracker.GetChanges(proc.Pid);
+        string? doubtful = null;
         foreach (var ch in changes)
         {
             if (ch.Kind != ChangeKind.FileCreate) continue;
             var fname = Path.GetFileName(ch.Location).ToLowerInvariant();
-            if (string.IsNullOrEmpty(fname)) continue;
-            foreach (var sig in RansomNoteNames)
+            if (!IsRansomNoteName(fname)) continue;
+            if (!MatchesNote(CommonNoteNames, fname))
             {
-                if (fname.StartsWith(sig, StringComparison.Ordinal) ||
-                    fname.Contains(sig, StringComparison.Ordinal))
-                {
-                    alerts.Add(new BehaviorAlert(proc.Pid, proc.Name, BehaviorSeverity.High,
-                        "RansomNote",
-                        Loc.F("Utworzono notkę szantażową: {0}", Path.GetFileName(ch.Location))));
-                    return;
-                }
+                AddRansomNote(proc, ch.Location, alerts);
+                return;
             }
+            doubtful ??= ch.Location;
         }
+        if (doubtful != null && DocumentsDamaged(changes, cfg.RansomwareDetect.EntropyThreshold))
+            AddRansomNote(proc, doubtful, alerts);
     }
 
+    private static void AddRansomNote(ProcessInfo proc, string path, List<BehaviorAlert> alerts)
+        => alerts.Add(new BehaviorAlert(proc.Pid, proc.Name, BehaviorSeverity.High, "RansomNote",
+            Loc.F("Utworzono notkę szantażową: {0}", Path.GetFileName(path))));
+
+    private static bool MatchesNote(string[] notes, string fileNameLower)
+        => notes.Any(note => note.Contains('.') ? fileNameLower == note : fileNameLower.Contains(note, StringComparison.Ordinal));
+
     public static bool IsRansomNoteName(string fileNameLower)
-    {
-        if (string.IsNullOrEmpty(fileNameLower)) return false;
-        foreach (var sig in RansomNoteNames)
-            if (fileNameLower.StartsWith(sig, StringComparison.Ordinal) ||
-                fileNameLower.Contains(sig, StringComparison.Ordinal))
-                return true;
-        return false;
-    }
+        => !string.IsNullOrEmpty(fileNameLower) && MatchesNote(RansomNoteNames, fileNameLower);
 
     private static void CheckEncryptionEntropy(
         ProcessTracker tracker, ProcessInfo proc, ShieldConfig cfg, List<BehaviorAlert> alerts)
     {
         if (!cfg.RansomwareDetect.EntropyCheck) return;
-        if (IsTrustedProcess(proc)) return;
 
         var changes = tracker.GetChanges(proc.Pid);
-        int highEntropyCount = 0;
+        bool originalsRemoved = changes.Count(c => c.Kind == ChangeKind.FileDelete
+                                                   && EncryptedDocument.IsDocument(c.Location))
+                                >= cfg.RansomwareDetect.EntropyMinFiles;
+        int encrypted = 0;
         double maxEntropy = 0;
-        foreach (var ch in changes)
-        {
-            if (ch.Kind != ChangeKind.FileModify && ch.Kind != ChangeKind.FileCreate) continue;
-            if (string.IsNullOrEmpty(ch.Location)) continue;
+        var latest = new Dictionary<string, DateTimeOffset>(StringComparer.OrdinalIgnoreCase);
+        foreach (var change in changes)
+            if (change.Kind is ChangeKind.FileModify or ChangeKind.FileCreate && change.Location.Length > 0)
+                latest[change.Location] = change.Timestamp;
 
-            FileInfo fi;
-            try { fi = new FileInfo(ch.Location); if (!fi.Exists) continue; }
-            catch { continue; }
-            if (fi.Length < 1024 || fi.Length > 4 * 1024 * 1024) continue;
-            try
+        foreach (var (path, changed) in latest)
+        {
+            if (tracker.IsKnownClean(proc.Pid, path, changed, originalsRemoved)
+                || tracker.ChangedByAnother(proc.Pid, path)) continue;
+            if (!EncryptedDocument.IsEncrypted(path, cfg.RansomwareDetect.EntropyThreshold,
+                                               () => originalsRemoved, out double entropy))
             {
-                using var fs = fi.OpenRead();
-                var buf = new byte[Math.Min(4096, fi.Length)];
-                int n = fs.Read(buf, 0, buf.Length);
-                double e = ShannonEntropy(buf.AsSpan(0, n));
-                if (e > maxEntropy) maxEntropy = e;
-                if (e >= cfg.RansomwareDetect.EntropyThreshold) highEntropyCount++;
-                if (highEntropyCount >= cfg.RansomwareDetect.EntropyMinFiles)
-                {
-                    alerts.Add(new BehaviorAlert(proc.Pid, proc.Name, BehaviorSeverity.High,
-                        "EncryptionEntropy",
-                        Loc.F("{0} plików zaszyfrowanych (entropia ≥ {1:F1}, maks. {2:F2})", highEntropyCount, cfg.RansomwareDetect.EntropyThreshold, maxEntropy)));
-                    return;
-                }
+                if (DateTimeOffset.UtcNow - changed > SettledAfter) tracker.MarkClean(proc.Pid, path, changed, originalsRemoved);
+                continue;
             }
-            catch {  }
+            maxEntropy = Math.Max(maxEntropy, entropy);
+            if (++encrypted < cfg.RansomwareDetect.EntropyMinFiles) continue;
+
+            alerts.Add(new BehaviorAlert(proc.Pid, proc.Name, BehaviorSeverity.High, "EncryptionEntropy",
+                Loc.F("{0} dokumentów zaszyfrowanych (entropia ≥ {1:F1}, maks. {2:F2})", encrypted,
+                      cfg.RansomwareDetect.EntropyThreshold, maxEntropy)));
+            return;
         }
     }
 
@@ -399,36 +513,26 @@ public static class BehaviorAnalyzer
         ProcessTracker tracker, ProcessInfo proc, ShieldConfig cfg, List<BehaviorAlert> alerts)
     {
         if (!cfg.RansomwareDetect.MassRename) return;
-        if (IsTrustedProcess(proc)) return;
 
-        var changes = tracker.GetChanges(proc.Pid);
-        int hits = 0;
+        int hits = 0, inspected = 0;
         string? sampleExt = null;
-        foreach (var ch in changes)
+        foreach (var ch in tracker.GetChanges(proc.Pid))
         {
             if (ch.Kind != ChangeKind.FileCreate) continue;
             var ext = Path.GetExtension(ch.Location).ToLowerInvariant();
-            if (string.IsNullOrEmpty(ext)) continue;
-            foreach (var sig in RansomEncryptedExtensions)
-            {
-                if (ext == sig || ext.StartsWith(sig, StringComparison.Ordinal))
-                {
-                    hits++;
-                    sampleExt ??= ext;
-                    break;
-                }
-            }
-            if (hits >= 3)
-            {
-                alerts.Add(new BehaviorAlert(proc.Pid, proc.Name, BehaviorSeverity.High,
-                    "RansomExtension",
-                    Loc.F("{0} plików dostało rozszerzenie ransomware '{1}'", hits, sampleExt)));
-                return;
-            }
+            if (ext.Length == 0 || !RansomEncryptedExtensions.Any(sig => ext.StartsWith(sig, StringComparison.Ordinal))) continue;
+            if (++inspected > DocumentsInspected) return;
+            if (!EncryptedDocument.IsLockedAway(ch.Location, cfg.RansomwareDetect.EntropyThreshold)) continue;
+
+            sampleExt ??= ext;
+            if (++hits < 3) continue;
+            alerts.Add(new BehaviorAlert(proc.Pid, proc.Name, BehaviorSeverity.High, "RansomExtension",
+                Loc.F("{0} plików dostało rozszerzenie ransomware '{1}'", hits, sampleExt)));
+            return;
         }
     }
 
-    private static double ShannonEntropy(ReadOnlySpan<byte> data)
+    internal static double ShannonEntropy(ReadOnlySpan<byte> data)
     {
         if (data.Length == 0) return 0;
         Span<int> hist = stackalloc int[256];
@@ -504,8 +608,7 @@ public static class BehaviorAnalyzer
                 && Mark(ref cat, "Persistence"))
 
             || (cmd.Contains("reg") && cmd.Contains(" add ")
-                && (cmd.Contains(@"currentversion
-un") || cmd.Contains("userinit")
+                && (cmd.Contains(@"currentversion\run") || cmd.Contains("userinit")
                     || cmd.Contains("appinit_dlls") || cmd.Contains(@"\windows|load")))
 
             || (cmd.Contains("curl") && (cmd.Contains("-o ") || cmd.Contains("--output"))
@@ -787,7 +890,7 @@ un") || cmd.Contains("userinit")
             int copies = 0; string? sample = null;
             foreach (var f in createdPe)
             {
-                if (imgSize <= 0 || TryFileSize(f) != imgSize) continue;
+                if (imgSize <= 0 || TryFileSize(f) != imgSize || IsUninstallerCopy(f)) continue;
                 imgHash ??= TryHash(proc.ImagePath);
                 var fh = TryHash(f);
                 if (imgHash != null && fh != null && imgHash.AsSpan().SequenceEqual(fh))
@@ -802,11 +905,13 @@ un") || cmd.Contains("userinit")
         {
             string ownDir = SafeDir(proc.ImagePath);
             var infected = changes
-                .Where(c => c.Kind == ChangeKind.FileModify && IsExecutableFile(c.Location)
+                .Where(c => c.Kind == ChangeKind.FileModify && ProgramExtensions.Contains(Path.GetExtension(c.Location))
                             && !PathEq(c.Location, proc.ImagePath)
                             && !PathEq(SafeDir(c.Location), ownDir))
                 .Select(c => c.Location)
                 .Distinct(StringComparer.OrdinalIgnoreCase)
+                .TakeLast(FilesInspected)
+                .Where(path => ExistedBefore(proc, path))
                 .ToList();
             if (infected.Count >= 2)
                 alerts.Add(new BehaviorAlert(proc.Pid, proc.Name, BehaviorSeverity.High, "FileInfector",
@@ -816,12 +921,40 @@ un") || cmd.Contains("userinit")
                     Loc.F("Proces zmodyfikował cudzy plik wykonywalny: {0}", infected[0])));
         }
 
+        createdPe.RemoveAll(path => Hips.HipsTrust.InProgramFiles(path)
+                                    || path.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase));
         if (sc.MassPeCreation && createdPe.Count >= 3 && !HasTrustedPublisher(proc.ImagePath))
         {
-            var sev = createdPe.Count >= 8 ? BehaviorSeverity.High : BehaviorSeverity.Medium;
-            alerts.Add(new BehaviorAlert(proc.Pid, proc.Name, sev, "MassPeCreation",
-                Loc.F("Proces utworzył {0} nowych plików wykonywalnych", createdPe.Count)));
+            int made = createdPe.TakeLast(FilesInspected).Count(path => ChangedDuring(proc, path));
+            if (made >= 3)
+                alerts.Add(new BehaviorAlert(proc.Pid, proc.Name, made >= 8 ? BehaviorSeverity.High : BehaviorSeverity.Medium,
+                    "MassPeCreation", Loc.F("Proces utworzył {0} nowych plików wykonywalnych", made)));
         }
+    }
+
+    private static bool IsUninstallerCopy(string path)
+    {
+        string folder = SafeDir(path), name = Path.GetFileName(folder);
+        return name.StartsWith("~nsu", StringComparison.OrdinalIgnoreCase)
+            && name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase)
+            && Path.GetFileName(SafeDir(folder)).Equals("Temp", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private const int FilesInspected = 60;
+    internal static readonly TimeSpan ClockSlack = TimeSpan.FromSeconds(2);
+
+    private static bool ExistedBefore(ProcessInfo proc, string path)
+        => TryFile(path) is { } file && file.CreationTimeUtc < proc.StartTime.UtcDateTime - ClockSlack;
+
+    private static bool ChangedDuring(ProcessInfo proc, string path)
+        => TryFile(path) is { } file
+           && (file.CreationTimeUtc > file.LastWriteTimeUtc ? file.CreationTimeUtc : file.LastWriteTimeUtc)
+              >= proc.StartTime.UtcDateTime - ClockSlack;
+
+    private static FileInfo? TryFile(string path)
+    {
+        try { return new FileInfo(path) is { Exists: true } file ? file : null; }
+        catch { return null; }
     }
 
     private static void ComputeBehaviorScore(ProcessInfo proc, ShieldConfig cfg, List<BehaviorAlert> alerts)
@@ -845,7 +978,7 @@ un") || cmd.Contains("userinit")
             Loc.F("sygnały: {0}", string.Join(", ", cats))));
     }
 
-    private static bool IsExecutableFile(string path)
+    internal static bool IsExecutableFile(string path)
     {
         var ext = Path.GetExtension(path);
         return !string.IsNullOrEmpty(ext) && ExecutableExtensions.Contains(ext);
@@ -906,6 +1039,7 @@ un") || cmd.Contains("userinit")
         return l.Contains(@"\windows\system32\")
             || l.Contains(@"\windows\syswow64\")
             || l.Contains(@"\windows\winsxs\")
+            || l.EndsWith(@":\windows\explorer.exe")
             || l.Contains(@"\program files\")
             || l.Contains(@"\program files (x86)\")
 

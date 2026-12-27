@@ -5,6 +5,7 @@ using Microsoft.Diagnostics.Tracing;
 using Microsoft.Diagnostics.Tracing.Parsers;
 using Microsoft.Diagnostics.Tracing.Parsers.Kernel;
 using Microsoft.Diagnostics.Tracing.Session;
+using Malward.ResidentShield.Rules;
 
 namespace Malward.ResidentShield;
 
@@ -18,6 +19,11 @@ public sealed class EtwMonitor : IDisposable
     private readonly Func<string, string?, bool>? _hipsCovers;
     private readonly Action<ScanEvent>?                  _scanCallback;
 
+    private RuleMonitor? _rules;
+    private ImplantMonitor? _implants;
+    private SecretsMonitor? _secrets;
+    private KeyboardMonitor? _keyboard;
+    private System.Threading.Timer? _flushTimer;
     private TraceEventSession? _session;
     private Thread?            _thread;
     private CancellationToken  _ct;
@@ -28,7 +34,8 @@ public sealed class EtwMonitor : IDisposable
         Malward.Engine.Data.SignatureStore.List("autostart_reg_keys");
 
     private readonly Dictionary<string, string> _deviceMap = BuildDeviceMap();
-    private readonly ConcurrentDictionary<int, DateTime> _lastAlerted = new();
+    private readonly ConcurrentDictionary<int, ConcurrentDictionary<string, long>> _lastAlerted = new();
+    private readonly ConcurrentDictionary<(int Pid, string Category), DateTime> _lastPrecursor = new();
 
     public EtwMonitor(
         ShieldConfig                        config,
@@ -41,6 +48,8 @@ public sealed class EtwMonitor : IDisposable
     {
         _bombGuard = bombGuard;
         _hipsCovers = hipsCovers;
+        _pendingTimer = new System.Threading.Timer(_ => RunPendingAnalysis(), null,
+            System.Threading.Timeout.Infinite, System.Threading.Timeout.Infinite);
         _config        = config;
         _tracker       = tracker;
         _rollback      = rollback;
@@ -51,6 +60,7 @@ public sealed class EtwMonitor : IDisposable
     public void Start(CancellationToken ct = default)
     {
         _ct = ct;
+        StartRules();
 
         try { TraceEventSession.GetActiveSession(SessionName)?.Dispose(); } catch { }
 
@@ -66,13 +76,12 @@ public sealed class EtwMonitor : IDisposable
             KernelTraceEventParser.Keywords.FileIOInit;
 
         bool fileTracking = _config.BehaviorMonitorEnabled && _config.BehaviorFileTrackingEnabled;
-        if (fileTracking)
-            keywords |= KernelTraceEventParser.Keywords.FileIO;
 
         _session.EnableKernelProvider(keywords,
             stackCapture: KernelTraceEventParser.Keywords.None);
 
         _session.Source.Kernel.ProcessStart += OnProcessStart;
+        _session.Source.Kernel.ProcessDCStart += OnProcessRunning;
 
         _session.Source.Kernel.ImageLoad += OnImageLoad;
         _session.Source.Kernel.ProcessStop  += OnProcessStop;
@@ -100,6 +109,7 @@ public sealed class EtwMonitor : IDisposable
             Name = "ETW-Processing", IsBackground = true,
         };
         _thread.Start();
+        _flushTimer = new System.Threading.Timer(_ => { try { _session?.Flush(); } catch { } }, null, FlushEveryMs, FlushEveryMs);
 
         Log.Info("ETW", "Session started (Process + Registry"
                         + (fileTracking ? " + FileIO)" : ", file tracking OFF)"));
@@ -109,10 +119,36 @@ public sealed class EtwMonitor : IDisposable
                                                      TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
     }
 
+    private void StartRules()
+    {
+        if (_alertCallback == null) return;
+        var pack = RulePack.Load(out var error);
+        if (pack is null) Log.Warn("Rules", $"Sigma rules are not available: {error}");
+        else Log.Info("Rules", $"{pack.Rules.Count} Sigma rules loaded (version {pack.Version})"
+                             + (pack.Damaged > 0 ? $", {pack.Damaged} could not be read" : ""));
+        _implants = new ImplantMonitor(_tracker, ResolveRuleOwner, AnalyzeIfRelevant);
+        _rules = new RuleMonitor(pack, _config, _tracker, ResolveRuleOwner, AnalyzeIfRelevant, _alertCallback,
+                                 _implants.ProgramStarted);
+        _secrets = new SecretsMonitor(_tracker, ResolveOffenderPid, _alertCallback, AnalyzeIfRelevant);
+        _keyboard = new KeyboardMonitor(_tracker, WorthFollowing, ResolveOffenderPid, _alertCallback, AnalyzeIfRelevant);
+    }
+
+    private const int FlushEveryMs = 100;
+
     public void Stop()
     {
+        _rules?.Dispose();
+        _rules = null;
+        _implants?.Dispose();
+        _implants = null;
+        _flushTimer?.Dispose();
+        _flushTimer = null;
+        _keyboard?.Dispose();
+        _keyboard = null;
+        _secrets = null;
         try { _statsTimer?.Dispose(); } catch { }
         _statsTimer = null;
+        _pendingAnalysis.Clear();
         try { _session?.Dispose(); } catch { }
         _session = null;
     }
@@ -139,30 +175,41 @@ public sealed class EtwMonitor : IDisposable
     {
         if (!_config.ProcessMonitorEnabled) return;
 
-        string image   = ResolveDevicePath(data.ImageFileName ?? "");
+        string image   = ResolveProcessImage(data);
         string cmdLine = data.CommandLine ?? "";
-        _tracker.Register(data.ProcessID, data.ParentID, data.ProcessName, image, cmdLine);
+        if (!IsDrivePath(image) && TakeEarlyImage(data.ProcessID, image) is { } early) image = early;
+        _tracker.Register(data.ProcessID, data.ParentID, data.ProcessName, image, cmdLine, started: true);
+        _lastAlerted.TryRemove(data.ProcessID, out _);
+        _worthFollowing.TryRemove(data.ProcessID, out _);
 
         CheckProcessBomb(data.ProcessID);
 
-        if (_scanCallback != null && !string.IsNullOrEmpty(image) && File.Exists(image))
-        {
-            _scanCallback(new ScanEvent(ScanEventKind.ProcessStarted,
-                image, data.ProcessID, data.ProcessName, DateTimeOffset.UtcNow));
-        }
+        if (IsDrivePath(image))
+            EmitProcessStarted(data.ProcessID, image, data.ProcessName);
+        else
+            RememberPendingImage(data.ProcessID, image, data.ProcessName);
 
         if (_scanCallback != null)
         {
             foreach (var target in LolBin.ExtractTargets(data.ProcessName, cmdLine))
-                _scanCallback(new ScanEvent(ScanEventKind.FileCreated,
+                _scanCallback(new ScanEvent(ScanEventKind.LaunchTarget,
                     target, data.ProcessID, data.ProcessName, DateTimeOffset.UtcNow));
         }
 
-        CheckSabotageLaunch(data.ProcessID, cmdLine);
-
-        CheckCommandLineAbuse(data.ProcessID);
+        CheckCommandLineAbuse(data.ProcessID, CheckSabotageLaunch(data.ProcessID, cmdLine));
+        _rules?.ProcessStarted(data.ProcessID);
 
         AnalyzeIfRelevant(data.ProcessID);
+    }
+
+    private void OnProcessRunning(ProcessTraceData data)
+    {
+        if (!_config.ProcessMonitorEnabled || data.ProcessID <= 4 || _tracker.GetProcess(data.ProcessID) is not null) return;
+        string image = NativeProcess.GetImagePath(data.ProcessID);
+        if (image.Length == 0) image = ResolveProcessImage(data);
+        _tracker.Register(data.ProcessID, data.ParentID, data.ProcessName, image, data.CommandLine ?? "",
+                          startedAt: NativeProcess.StartedAt(data.ProcessID));
+        if (!SystemGuard.IsProtectedPath(image)) AnalyzeIfRelevant(data.ProcessID);
     }
 
     private void CheckProcessBomb(int pid)
@@ -194,7 +241,84 @@ public sealed class EtwMonitor : IDisposable
         _tracker.Unregister(data.ProcessID);
 
         _worthFollowing.TryRemove(data.ProcessID, out _);
+        _lastAlerted.TryRemove(data.ProcessID, out _);
         _lastAnalyzeMs.TryRemove(data.ProcessID, out _);
+        _ownOpener.TryRemove(data.ProcessID, out _);
+        _rawDiskOpened.TryRemove(data.ProcessID, out _);
+        _pendingImage.TryRemove(data.ProcessID, out _);
+        _earlyImage.TryRemove(data.ProcessID, out _);
+    }
+
+    private readonly record struct PendingImage(string ShortName, string ProcessName, long Tick);
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<int, PendingImage> _pendingImage = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<int, (string Path, long Tick)> _earlyImage = new();
+
+    private const long ImageMatchWindowMs = 10_000;
+
+    private void EmitProcessStarted(int pid, string image, string? processName)
+    {
+        if (_scanCallback == null || !File.Exists(image)) return;
+        _scanCallback(new ScanEvent(ScanEventKind.ProcessStarted,
+            image, pid, processName, DateTimeOffset.UtcNow));
+    }
+
+    private void RememberPendingImage(int pid, string shortName, string? processName)
+    {
+        if (_pendingImage.Count > 256) PruneImageMaps();
+        _pendingImage[pid] = new PendingImage(Path.GetFileName(shortName), processName ?? "", Environment.TickCount64);
+    }
+
+    private string? TakeEarlyImage(int pid, string shortName)
+    {
+        if (!_earlyImage.TryRemove(pid, out var e)) return null;
+        if (Environment.TickCount64 - e.Tick > ImageMatchWindowMs) return null;
+        return ImageNameMatches(e.Path, shortName) ? e.Path : null;
+    }
+
+    private static bool ImageNameMatches(string fullPath, string shortName)
+    {
+        string name = Path.GetFileName(shortName ?? "");
+        if (name.Length == 0) return true;
+        return Path.GetFileName(fullPath).StartsWith(name, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool LooksLikeLibrary(string file)
+        => file.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)
+        || file.EndsWith(".ocx", StringComparison.OrdinalIgnoreCase)
+        || file.EndsWith(".cpl", StringComparison.OrdinalIgnoreCase)
+        || file.EndsWith(".drv", StringComparison.OrdinalIgnoreCase)
+        || file.EndsWith(".sys", StringComparison.OrdinalIgnoreCase)
+        || file.EndsWith(".mui", StringComparison.OrdinalIgnoreCase)
+        || file.EndsWith(".winmd", StringComparison.OrdinalIgnoreCase);
+
+    private void ResolveImageFromLoad(ImageLoadTraceData data)
+    {
+        string file = data.FileName ?? "";
+        int pid = data.ProcessID;
+        if (pid <= 4 || !IsDrivePath(file) || LooksLikeLibrary(file)) return;
+
+        if (_pendingImage.TryRemove(pid, out var pending))
+        {
+            if (Environment.TickCount64 - pending.Tick > ImageMatchWindowMs
+                || !ImageNameMatches(file, pending.ShortName))
+                return;
+            _tracker.UpdateImagePath(pid, file);
+            EmitProcessStarted(pid, file, pending.ProcessName);
+            return;
+        }
+
+        if (_earlyImage.Count > 256) PruneImageMaps();
+        _earlyImage.TryAdd(pid, (file, Environment.TickCount64));
+    }
+
+    private void PruneImageMaps()
+    {
+        long now = Environment.TickCount64;
+        foreach (var kv in _pendingImage)
+            if (now - kv.Value.Tick > ImageMatchWindowMs) _pendingImage.TryRemove(kv.Key, out _);
+        foreach (var kv in _earlyImage)
+            if (now - kv.Value.Tick > ImageMatchWindowMs) _earlyImage.TryRemove(kv.Key, out _);
     }
 
     private void OnRegistrySet(RegistryTraceData data)
@@ -208,6 +332,7 @@ public sealed class EtwMonitor : IDisposable
             autostart ? ChangeKind.RegAutostart : ChangeKind.RegSet,
             key, data.ValueName, autostart);
         NoteRegistryAuthor(key, data.ProcessID);
+        _rules?.RegistrySet(data.ProcessID, key, data.ValueName);
 
         AnalyzeIfRelevant(data.ProcessID);
     }
@@ -219,6 +344,7 @@ public sealed class EtwMonitor : IDisposable
         string key = data.KeyName ?? "";
         _tracker.RecordRegistryOp(data.ProcessID, ChangeKind.RegCreate, key, null, IsAutostartKey(key));
         NoteRegistryAuthor(key, data.ProcessID);
+        _rules?.RegistryCreated(data.ProcessID, key);
 
         string? svc = ExtractServiceName(key);
         if (svc != null)
@@ -234,6 +360,8 @@ public sealed class EtwMonitor : IDisposable
         _tracker.RecordRegistryOp(data.ProcessID, ChangeKind.RegDelete,
             data.KeyName ?? "", data.ValueName, false);
         NoteRegistryAuthor(data.KeyName ?? "", data.ProcessID);
+        _rules?.RegistryDeleted(data.ProcessID, data.KeyName ?? "",
+                                string.IsNullOrEmpty(data.ValueName) ? null : data.ValueName);
     }
 
     private void NoteRegistryAuthor(string key, int pid)
@@ -260,19 +388,60 @@ public sealed class EtwMonitor : IDisposable
         string raw = data.FileName ?? "";
 
         if (DefenseTamper.IsRawDiskPath(raw))
-            CheckRawDiskAccess(data.ProcessID, raw);
+            NoteRawDiskOpened(data.ProcessID, raw);
 
         string path = ResolveDevicePath(raw);
         if (string.IsNullOrEmpty(path)) return;
 
-        if (MayCreateFile(data))
+        if (_secrets is not null && _config.BehaviorMonitorEnabled && SecretStore.HasSecretName(path))
+            _secrets.Opened(data.ProcessID, path);
+
+        bool mayCreate = MayCreateFile(data);
+        if (mayCreate)
+        {
             _tracker.RecordFileOp(data.ProcessID, ChangeKind.FileCreate, path);
+            _rules?.FileCreated(data.ProcessID, path);
+        }
+        else if (_scanCallback != null && _config.ScanOnRead && !_config.BehaviorOnly
+                 && OpenWorthScanning(data.ProcessID, path))
+            _scanCallback(new ScanEvent(ScanEventKind.FileOpened, path, data.ProcessID, null, DateTimeOffset.UtcNow));
 
         if (path.Contains(@"\System32\Tasks\", StringComparison.OrdinalIgnoreCase))
         {
             _tracker.RecordScheduledTask(data.ProcessID, path);
             AnalyzeIfRelevant(data.ProcessID);
         }
+    }
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<int, bool> _ownOpener = new();
+    private List<string>? _openExtSource;
+    private HashSet<string> _openExts = new(StringComparer.OrdinalIgnoreCase);
+
+    private bool OpenWorthScanning(int pid, string path)
+    {
+        if (pid <= 4 || pid == Environment.ProcessId) return false;
+        if (!OpenExtensionWatched(path)) return false;
+        if (SystemGuard.IsProtectedPath(path) || SystemGuard.IsOwnComponent(path)) return false;
+        bool own = _ownOpener.GetOrAdd(pid, p =>
+        {
+            string? img = null;
+            try { img = _tracker.GetProcess(p)?.ImagePath ?? NativeProcess.GetImagePath(p); } catch { }
+            return !string.IsNullOrEmpty(img) && SystemGuard.IsOwnComponent(img);
+        });
+        return !own;
+    }
+
+    private bool OpenExtensionWatched(string path)
+    {
+        if (_config.ScanAllExtensions) return true;
+        var src = _config.WatchedExtensions;
+        if (!ReferenceEquals(src, _openExtSource))
+        {
+            _openExts = new HashSet<string>(src ?? new List<string>(), StringComparer.OrdinalIgnoreCase);
+            _openExtSource = src;
+        }
+        var ext = Path.GetExtension(path);
+        return ext.Length > 0 && _openExts.Contains(ext);
     }
 
     private readonly System.Collections.Concurrent.ConcurrentDictionary<int, bool> _worthFollowing = new();
@@ -283,16 +452,29 @@ public sealed class EtwMonitor : IDisposable
         if (pid <= 4 || pid == Environment.ProcessId) return false;
         return _worthFollowing.GetOrAdd(pid, p =>
         {
-            string? img = null;
-            try { img = _tracker.GetProcess(p)?.ImagePath ?? NativeProcess.GetImagePath(p); } catch { }
+            var process = _tracker.GetProcess(p);
+            string? img = process?.ImagePath;
+            if (string.IsNullOrEmpty(img))
+            {
+                try { img = NativeProcess.GetImagePath(p); } catch { }
+            }
             if (string.IsNullOrEmpty(img)) return true;
             if (SystemGuard.IsOwnComponent(img)) return false;
-            return !(Hips.HipsTrust.IsTrustedProgram(img) && !Hips.HipsTrust.InUserWritableArea(img));
+            if (ProgramIdentity.ScriptOf(process) is not null) return true;
+            if (ProgramIdentity.IsPartOfWindows(img)) return ResolveOffenderPid(p) > 0;
+            if (!Hips.HipsTrust.IsTrustedProgram(img)) return true;
+            return !Hips.HipsTrust.TrustSignedInUserArea && Hips.HipsTrust.InUserWritableArea(img);
         });
     }
 
     private void OnFileWrite(FileIOReadWriteTraceData data)
     {
+        if (!_rawDiskOpened.IsEmpty && _rawDiskOpened.ContainsKey(data.ProcessID)
+            && data.FileName is { Length: > 0 and < 64 } target && DefenseTamper.IsRawDiskPath(target))
+        {
+            CheckRawDiskWrite(data.ProcessID, target);
+            return;
+        }
         if (!_config.BehaviorFileTrackingEnabled) return;
         if (!_config.BehaviorMonitorEnabled) return;
         System.Threading.Interlocked.Increment(ref _fileSeen);
@@ -317,17 +499,61 @@ public sealed class EtwMonitor : IDisposable
         if (SystemGuard.IsProtectedPath(path)) return;
 
         _tracker.RecordFileOp(data.ProcessID, ChangeKind.FileDelete, path);
+        _rules?.FileDeleted(data.ProcessID, path);
     }
 
     private void AnalyzeIfRelevant(int pid)
     {
         if (_alertCallback == null || !_config.BehaviorMonitorEnabled) return;
 
-        long teraz = Environment.TickCount64;
-        long ostatnio = _lastAnalyzeMs.GetOrAdd(pid, 0);
-        if (teraz - ostatnio < 500) return;
-        _lastAnalyzeMs[pid] = teraz;
+        long tick = Environment.TickCount64;
+        if (tick - _lastAnalyzeMs.GetOrAdd(pid, 0) < AnalyzeIntervalMs)
+        {
+            _pendingAnalysis[pid] = 0;
+            ArmPendingAnalysis();
+            return;
+        }
+        _lastAnalyzeMs[pid] = tick;
+        _pendingAnalysis.TryRemove(pid, out _);
+        AnalyzeNow(pid);
+    }
 
+    private const int AnalyzeIntervalMs = 500;
+    private readonly ConcurrentDictionary<int, byte> _pendingAnalysis = new();
+    private readonly System.Threading.Timer _pendingTimer;
+    private int _pendingArmed;
+
+    private void ArmPendingAnalysis()
+    {
+        if (System.Threading.Interlocked.CompareExchange(ref _pendingArmed, 1, 0) != 0) return;
+        try { _pendingTimer.Change(AnalyzeIntervalMs + 50, System.Threading.Timeout.Infinite); }
+        catch (ObjectDisposedException) { }
+    }
+
+    private void RunPendingAnalysis()
+    {
+        try
+        {
+            foreach (var pid in _pendingAnalysis.Keys)
+            {
+                long tick = Environment.TickCount64;
+                bool exited = _tracker.HasExited(pid);
+                if (!exited && _lastAnalyzeMs.TryGetValue(pid, out var last) && tick - last < AnalyzeIntervalMs) continue;
+                if (!_pendingAnalysis.TryRemove(pid, out _)) continue;
+                if (!exited) _lastAnalyzeMs[pid] = tick;
+                AnalyzeNow(pid);
+            }
+        }
+        catch (Exception ex) { Log.Error("ETW", $"Deferred analysis error: {ex.Message}"); }
+        finally
+        {
+            System.Threading.Interlocked.Exchange(ref _pendingArmed, 0);
+            if (!_pendingAnalysis.IsEmpty) ArmPendingAnalysis();
+        }
+    }
+
+    private void AnalyzeNow(int pid)
+    {
         var proc = _tracker.GetProcess(pid);
         if (proc == null) return;
         if (pid == Environment.ProcessId) return;
@@ -351,36 +577,41 @@ public sealed class EtwMonitor : IDisposable
 
         if (Hips.HipsSelfGuard.IsOwnProcessTree(blame.Pid)) return;
 
-        var now = DateTime.UtcNow;
-        if (_lastAlerted.TryGetValue(pid, out var last) && (now - last).TotalSeconds < 3)
-            return;
+        string subject = ProgramIdentity.SubjectOf(blame);
+        var reported = _lastAlerted.GetOrAdd(pid, _ => new ConcurrentDictionary<string, long>());
+        long now = Environment.TickCount64;
 
-        var alerts = BehaviorAnalyzer.Analyze(_tracker, pid, _config, viaTrustedTool);
+        var found = BehaviorAnalyzer.Analyze(_tracker, pid, _config, viaTrustedTool)
+            .Where(a => !a.Command && (a.Severity == BehaviorSeverity.High || _hipsCovers?.Invoke(a.Category, subject) == true))
+            .OrderBy(BehaviorAnalyzer.Urgency);
+        foreach (var alert in found)
+        {
+            long pause = BehaviorAnalyzer.IsSevere(alert.Category) ? SevereRepeatMs : RepeatMs;
+            if (reported.TryGetValue(alert.Category, out long last) && now - last < pause) continue;
+            reported[alert.Category] = now;
 
-        var worst = alerts.FirstOrDefault(a => a.Severity == BehaviorSeverity.High)
-                 ?? alerts.FirstOrDefault(a => _hipsCovers?.Invoke(a.Category, blame.ImagePath) == true);
-        if (worst == null) return;
+            if (!SurvivesSignature(alert.Category)
+                && (ProgramIdentity.HasSignature(blame) || UnpackedBySignedInstaller(blame)))
+            {
+                Log.Info("Behavior", $"Skipped alert {alert.Category} for PID {blame.Pid} " +
+                                     $"({blame.Name}) — the program carries a valid digital signature.");
+                continue;
+            }
 
-        if (viaTrustedTool)
-            worst = worst with
+            var worst = !viaTrustedTool ? alert : alert with
             {
                 Pid = blame.Pid,
                 ProcessName = blame.Name,
-                Description = $"{worst.Description} (przez {proc.Name})",
+                Description = $"{alert.Description} (przez {proc.Name})",
             };
-
-        if (!SurvivesSignature(worst.Category)
-            && (SystemGuard.HasValidSignature(blame.ImagePath) || UnpackedBySignedInstaller(blame)))
-        {
-            Log.Info("Behavior", $"Skipped alert {worst.Category} for PID {blame.Pid} " +
-                                 $"({blame.Name}) — the program carries a valid digital signature.");
+            try { _alertCallback?.Invoke(worst, blame); }
+            catch (Exception ex) { Log.Error("ETW", $"Alert callback error: {ex.Message}"); }
             return;
         }
-
-        _lastAlerted[pid] = now;
-        try { _alertCallback(worst, blame); }
-        catch (Exception ex) { Log.Error("ETW", $"Alert callback error: {ex.Message}"); }
     }
+
+    private const long SevereRepeatMs = 3_000;
+    private const long RepeatMs = 60_000;
 
     private bool UnpackedBySignedInstaller(ProcessInfo proc)
     {
@@ -418,6 +649,12 @@ public sealed class EtwMonitor : IDisposable
 
     private void OnImageLoad(ImageLoadTraceData data)
     {
+        if (_config.ProcessMonitorEnabled)
+        {
+            try { ResolveImageFromLoad(data); }
+            catch (Exception ex) { Log.Debug("ETW", $"image resolve: {ex.Message}"); }
+        }
+
         if (_alertCallback == null || !_config.BehaviorMonitorEnabled) return;
 
         try
@@ -428,6 +665,7 @@ public sealed class EtwMonitor : IDisposable
 
             if (!file.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) &&
                 !file.EndsWith(".ocx", StringComparison.OrdinalIgnoreCase)) return;
+            _rules?.ModuleLoaded(data.ProcessID, file);
 
             if (!Hips.HipsTrust.InUserWritableArea(file)) return;
             if (SystemGuard.IsOwnComponent(file)) return;
@@ -481,7 +719,17 @@ public sealed class EtwMonitor : IDisposable
         return untrusted;
     }
 
-    private void CheckCommandLineAbuse(int pid)
+    private bool IsNetHelperOfNet(ProcessInfo proc)
+    {
+        if (!Path.GetFileNameWithoutExtension(proc.Name).Equals("net1", StringComparison.OrdinalIgnoreCase)) return false;
+        if (proc.ParentPid <= 4) return false;
+        var parent = _tracker.GetProcess(proc.ParentPid);
+        if (parent == null) return false;
+        var name = parent.Name.Length > 0 ? parent.Name : Path.GetFileName(parent.ImagePath);
+        return Path.GetFileNameWithoutExtension(name).Equals("net", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void CheckCommandLineAbuse(int pid, string? alreadyReported)
     {
         if (_alertCallback == null || !_config.BehaviorMonitorEnabled) return;
         try
@@ -492,74 +740,135 @@ public sealed class EtwMonitor : IDisposable
 
             if (Hips.HipsSelfGuard.IsOwnCommand(proc.CommandLine)) return;
             if (Hips.HipsSelfGuard.IsOwnProcessTree(pid)) return;
+            if (IsNetHelperOfNet(proc)) return;
 
             foreach (var alert in BehaviorAnalyzer.AnalyzeCommandLine(proc))
-                _alertCallback(alert, proc);
+                if (alert.Category != alreadyReported) ReportCommand(alert, proc);
         }
         catch (Exception ex) { Log.Debug("ETW", ex.Message); }
     }
 
-    private void CheckSabotageLaunch(int pid, string cmdLine)
+    private void ReportCommand(BehaviorAlert alert, ProcessInfo proc)
     {
-        if (_alertCallback == null || !_config.BehaviorMonitorEnabled) return;
-        if (!_config.RansomwareDetect.DefenseTamper) return;
+        int starter = StarterOf(proc.Pid);
+        if (starter == proc.Pid)
+        {
+            _alertCallback!(alert, proc);
+            return;
+        }
+
+        var origin = starter > 0 ? _tracker.GetProcess(starter) : null;
+        if (origin is not null && !ProgramIdentity.HasSignature(origin))
+        {
+            _tracker.NoteSignal(origin.Pid, new BehaviorSignal(BehaviorAnalyzer.CommandSignal + alert.Category, alert.Category,
+                BehaviorSeverity.Medium, alert.Description));
+            AnalyzeIfRelevant(origin.Pid);
+        }
+        _alertCallback!(alert with { Command = true, Origin = origin, CommandLine = proc.CommandLine }, proc);
+    }
+
+    private int StarterOf(int pid)
+    {
+        if (IsStarter(_tracker.GetProcess(pid))) return pid;
+        foreach (int ancestor in _tracker.GetLineage(pid, NativeProcess.GetParentPid))
+        {
+            var process = _tracker.GetProcess(ancestor);
+            string image = process?.ImagePath ?? NativeProcess.GetImagePath(ancestor);
+            if (SystemGuard.IsCriticalProcess(ancestor, Path.GetFileName(image), image)) break;
+            if (IsStarter(process)) return ancestor;
+        }
+        return 0;
+    }
+
+    private static bool IsStarter(ProcessInfo? process)
+        => process is not null && process.ImagePath.Contains('\\')
+           && (ProgramIdentity.ScriptOf(process) is not null
+               || (!ProgramIdentity.IsPartOfWindows(process.ImagePath) && !ProgramIdentity.IsScriptHost(process.ImagePath)));
+
+    private string? CheckSabotageLaunch(int pid, string cmdLine)
+    {
+        if (_alertCallback == null || !_config.BehaviorMonitorEnabled) return null;
+        if (!_config.RansomwareDetect.DefenseTamper) return null;
 
         var hit = DefenseTamper.Match(cmdLine);
-        if (hit == null) return;
+        if (hit == null) return null;
+        string text = $"{hit.Value.Description}: {Trunc(cmdLine, 160)}";
 
         int target = ResolveOffenderPid(pid);
-        if (target <= 0) return;
-        var proc = _tracker.GetProcess(target);
-        if (proc == null) return;
+        var proc = _tracker.GetProcess(target > 0 ? target : pid);
+        if (proc == null) return null;
 
-        var alert = new BehaviorAlert(target, proc.Name, BehaviorSeverity.High,
-            hit.Value.Category, $"{hit.Value.Description}: {Trunc(cmdLine, 160)}");
-        RaiseSpecial(target, proc, alert);
-    }
-
-    private void CheckRawDiskAccess(int pid, string rawPath)
-    {
-        if (_alertCallback == null || !_config.BehaviorMonitorEnabled) return;
-        if (!_config.RansomwareDetect.RawDiskGuard) return;
-
-        int target = ResolveOffenderPid(pid);
-        if (target <= 0) return;
-        var proc = _tracker.GetProcess(target);
-        if (proc == null) return;
-
-        var alert = new BehaviorAlert(target, proc.Name, BehaviorSeverity.High, "RawDiskWrite",
-            $"Bezposredni dostep do surowego dysku (mozliwy wiper/bootkit — nadpisanie MBR/GPT): {rawPath}");
-        RaiseSpecial(target, proc, alert);
-    }
-
-    private static bool RunsUntrustedScript(ProcessInfo proc)
-    {
-        try
+        if (target > 0)
         {
-            if (string.IsNullOrEmpty(proc.CommandLine)) return false;
-            var host = Path.GetFileName(proc.ImagePath ?? "");
-            if (host.Length == 0 || !LolBin.IsInterpreter(host)) return false;
-            foreach (var target in LolBin.ExtractTargets(host, proc.CommandLine))
-                if (!SystemGuard.IsTrustedImage(target)) return true;
-            return false;
+            RaiseSpecial(target, proc, new BehaviorAlert(target, proc.Name, BehaviorSeverity.High, hit.Value.Category, text));
+            return hit.Value.Category;
         }
-        catch { return false; }
+
+        if (SystemGuard.IsOwnComponent(proc.ImagePath) || Hips.HipsSelfGuard.IsOwnCommand(proc.CommandLine)
+            || Hips.HipsSelfGuard.IsOwnProcessTree(pid)) return null;
+        ReportCommand(new BehaviorAlert(pid, proc.Name, BehaviorSeverity.High, hit.Value.Category, text), proc);
+        return hit.Value.Category;
+    }
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<int, string> _rawDiskOpened = new();
+
+    private void NoteRawDiskOpened(int pid, string rawPath)
+    {
+        if (_alertCallback == null || !_config.BehaviorMonitorEnabled || !_config.RansomwareDetect.RawDiskGuard) return;
+        if (_rawDiskOpened.Count > 256) _rawDiskOpened.Clear();
+        if (_rawDiskOpened.TryAdd(pid, rawPath))
+            Log.Debug("Precursor", $"PID {pid} {_tracker.GetProcess(pid)?.Name} opened {rawPath}");
+    }
+
+    private void CheckRawDiskWrite(int pid, string rawPath)
+    {
+        int target = ResolveOffenderPid(pid);
+        if (target <= 0 || _tracker.GetProcess(target) is not { } proc) return;
+        if (!RawDisk.IsInternal(rawPath))
+        {
+            if (_rawDiskOpened.TryUpdate(pid, "", rawPath))
+                Log.Info("Precursor", $"PID {target} {proc.Name} writes directly to {rawPath}, an external or virtual disk, no reaction.");
+            return;
+        }
+        RaiseSpecial(target, proc, new BehaviorAlert(target, proc.Name, BehaviorSeverity.High, "RawDiskWrite",
+            Malward.Engine.Util.Loc.F("Zapis wprost na dysk, z pominięciem systemu plików: {0}", rawPath)));
+    }
+
+    private static bool RunsUntrustedScript(ProcessInfo? proc) => ProgramIdentity.ScriptOf(proc) is not null;
+
+    private int ResolveRuleOwner(int pid)
+    {
+        int owner = ResolveOffenderPid(pid);
+        for (int depth = 0; depth < 6 && owner > 0; depth++)
+        {
+            var program = _tracker.GetProcess(owner);
+            if (program is null || RunsUntrustedScript(program)
+                || !Malward.Engine.Util.SystemFileCheck.IsSignedByMicrosoft(program.ImagePath)) return owner;
+            int above = ResolveOffenderPid(program.ParentPid);
+            if (above == owner) return owner;
+            owner = above;
+        }
+        return owner;
     }
 
     private int ResolveOffenderPid(int pid)
     {
-        var selfImg = _tracker.GetProcess(pid)?.ImagePath;
+        var self = _tracker.GetProcess(pid);
+        var selfImg = self?.ImagePath;
         if (string.IsNullOrEmpty(selfImg)) selfImg = NativeProcess.GetImagePath(pid);
+        if (SystemGuard.IsOwnComponent(selfImg) && !SystemGuard.IsInQuarantine(selfImg)) return 0;
         if (!string.IsNullOrEmpty(selfImg) && !SystemGuard.IsTrustedImage(selfImg))
             return pid;
+        if (RunsUntrustedScript(self)) return pid;
 
-        foreach (var anc in NativeProcess.GetAncestors(pid))
+        foreach (var anc in _tracker.GetLineage(pid, NativeProcess.GetParentPid))
         {
-            if (anc <= 4) break;
-            var img = NativeProcess.GetImagePath(anc);
+            var img = _tracker.HasExited(anc) ? "" : NativeProcess.GetImagePath(anc);
+            if (string.IsNullOrEmpty(img)) img = _tracker.GetProcess(anc)?.ImagePath ?? "";
             string name = string.IsNullOrEmpty(img) ? "" : Path.GetFileName(img);
             if (SystemGuard.IsCriticalProcess(anc, name, img)) break;
             if (!string.IsNullOrEmpty(img) && !SystemGuard.IsTrustedImage(img)) return anc;
+            if (RunsUntrustedScript(_tracker.GetProcess(anc))) return anc;
         }
         return 0;
     }
@@ -569,8 +878,10 @@ public sealed class EtwMonitor : IDisposable
         if (SystemGuard.IsOwnComponent(proc.ImagePath) && !SystemGuard.IsInQuarantine(proc.ImagePath))
             return;
         var now = DateTime.UtcNow;
-        if (_lastAlerted.TryGetValue(pid, out var last) && (now - last).TotalSeconds < 3) return;
-        _lastAlerted[pid] = now;
+        var key = (pid, alert.Category);
+        if (_lastPrecursor.TryGetValue(key, out var last) && (now - last).Duration().TotalSeconds < 3) return;
+        if (_lastPrecursor.Count > 512) _lastPrecursor.Clear();
+        _lastPrecursor[key] = now;
         Log.Alert("Precursor", $"[{alert.Category}] PID {pid} {proc.Name}: {alert.Description}");
         try { _alertCallback!(alert, proc); }
         catch (Exception ex) { Log.Error("ETW", $"Alert callback error: {ex.Message}"); }
@@ -597,6 +908,61 @@ public sealed class EtwMonitor : IDisposable
         string name = slash < 0 ? rest : rest[..slash];
 
         return slash < 0 && name.Length > 0 ? name : null;
+    }
+
+    private static string? ImageFromCommandLine(string cmdLine, string shortName)
+    {
+        string s = cmdLine.TrimStart();
+        if (s.Length < 4) return null;
+
+        var candidates = new List<string>(4);
+        if (s[0] == '"')
+        {
+            int end = s.IndexOf('"', 1);
+            if (end > 1) candidates.Add(s.Substring(1, end - 1));
+        }
+        else
+        {
+            int from = 0;
+            for (int i = 0; i < 4; i++)
+            {
+                int sp = s.IndexOf(' ', from);
+                candidates.Add(sp < 0 ? s : s.Substring(0, sp));
+                if (sp < 0) break;
+                from = sp + 1;
+            }
+        }
+
+        foreach (var c in candidates)
+        {
+            if (!IsDrivePath(c)) continue;
+            foreach (var path in new[] { c, c + ".exe" })
+            {
+                try
+                {
+                    if (File.Exists(path) && ImageNameMatches(path, shortName)) return Path.GetFullPath(path);
+                }
+                catch { }
+            }
+        }
+        return null;
+    }
+
+    private static bool IsDrivePath(string path)
+        => path.Length > 3 && path[1] == ':' && (path[2] == '\\' || path[2] == '/');
+
+    private string ResolveProcessImage(ProcessTraceData data)
+    {
+        string path = "";
+        try { path = ResolveDevicePath(data.KernelImageFileName ?? ""); } catch { }
+        if (IsDrivePath(path)) return path;
+
+        try { path = NativeProcess.GetImagePath(data.ProcessID) ?? ""; } catch { path = ""; }
+        if (IsDrivePath(path)) return path;
+        path = ImageFromCommandLine(data.CommandLine ?? "", data.ImageFileName ?? "") ?? "";
+        if (IsDrivePath(path)) return path;
+
+        return ResolveDevicePath(data.ImageFileName ?? "");
     }
 
     private string ResolveDevicePath(string devicePath)
@@ -628,5 +994,9 @@ public sealed class EtwMonitor : IDisposable
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     private static extern uint QueryDosDevice(string deviceName, StringBuilder targetPath, int maxLength);
 
-    public void Dispose() => Stop();
+    public void Dispose()
+    {
+        Stop();
+        _pendingTimer.Dispose();
+    }
 }

@@ -79,6 +79,19 @@ internal static class Program
             if (!Directory.Exists(opts.Staging)) { Log("ERROR: the new-version directory does not exist."); return 3; }
             if (!Directory.Exists(opts.Install)) { Log("ERROR: the install directory does not exist."); return 4; }
 
+            var incomplete = MissingAssemblies(opts.Staging);
+            if (incomplete.Count > 0)
+            {
+                Log($"ERROR: the new version is incomplete, missing: {string.Join(", ", incomplete)}.");
+                Log("  Installing it would leave a program that cannot start. Nothing was changed.");
+                Log("  The files were most likely removed by an antivirus program after the download.");
+                WriteOutcome(incomplete.Select(n => $"{n}: missing from the downloaded package").ToList(), null);
+                WaitForExit(opts.WaitPid);
+                if (opts.Relaunch) Relaunch(opts.Install);
+                CleanStaging(opts.Staging);
+                return 7;
+            }
+
             var self = Path.GetDirectoryName(Environment.ProcessPath ?? "") ?? "";
             if (SamePath(self, opts.Install))
             {
@@ -109,6 +122,10 @@ internal static class Program
             RetireRenamedComponents(opts.Install);
             Log($"Files copied: {copied}, failed: {failed.Count}");
             foreach (var f in failed) Log($"  NOT WRITTEN: {f}");
+
+            Step("Zabezpieczam folder danych…", "Securing the data folder…");
+            var locked = Malward.ResidentShield.ProgramDataLock.LockProgramData(m => Log("  " + m));
+            Log($"Data folder lock: {locked}");
 
             Step("Uruchamiam usługi ochrony…", "Starting protection services…");
             StartServices(stopped);
@@ -341,6 +358,23 @@ internal static class Program
     /// written to, so that is what gets checked - and the guard marker is only dropped once
     /// the write succeeds, otherwise the service and the updater disagree about reality.
     /// </remarks>
+    private static List<string> MissingAssemblies(string dir)
+    {
+        var missing = new List<string>();
+        try
+        {
+            if (!File.Exists(Path.Combine(dir, "Malward.exe"))) missing.Add("Malward.exe");
+            foreach (var rc in Directory.EnumerateFiles(dir, "*.runtimeconfig.json"))
+            {
+                var name = Path.GetFileName(rc);
+                var stem = name[..^".runtimeconfig.json".Length];
+                if (!File.Exists(Path.Combine(dir, stem + ".dll"))) missing.Add(stem + ".dll");
+            }
+        }
+        catch (Exception ex) { Log($"  completeness check failed: {ex.Message}"); }
+        return missing;
+    }
+
     private static bool UnlockInstallFolder(string dir)
     {
         try

@@ -41,7 +41,8 @@ public static class RegistryWriters
     }
 
     public static Author? Recent(string area)
-        => Last.TryGetValue(area, out var a) && DateTime.UtcNow - a.WhenUtc <= Window
+        => Last.TryGetValue(area, out var a) && DateTime.UtcNow - a.WhenUtc is var age
+           && age >= TimeSpan.Zero && age <= Window
            ? a : null;
 
     public static void Clear() => Last.Clear();

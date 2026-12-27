@@ -1,13 +1,15 @@
-﻿namespace Malward.ResidentShield;
+﻿using Malward.Engine.Core;
+using Malward.Engine.Util;
 
-public sealed class ThreatHandler
+namespace Malward.ResidentShield;
+
+public sealed class ThreatHandler : IBehaviorReaction
 {
     private readonly ShieldConfig   _config;
     private readonly RollbackDb     _rollback;
     private readonly ProcessTracker _tracker;
     private readonly Notifier       _notify;
     private readonly NotifyBus      _bus = new();
-    private readonly BackupEngineIpcClient _backupIpc;
 
     private static readonly string QuarantineDir = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
@@ -28,8 +30,24 @@ public sealed class ThreatHandler
         _rollback = rollback;
         _tracker  = tracker;
         _notify   = notify;
-        _backupIpc = new BackupEngineIpcClient(
-            string.IsNullOrEmpty(config.BackupEnginePipe) ? "malward-backup" : config.BackupEnginePipe);
+    }
+
+    public Func<string, bool>? TrustedProgram { get; set; }
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTime> _ignored
+        = new(StringComparer.OrdinalIgnoreCase);
+
+    private bool IsTrustedImage(string? image)
+    {
+        if (string.IsNullOrEmpty(image)) return false;
+        try { return SystemGuard.HasValidSignature(image) || TrustedProgram?.Invoke(image) == true; }
+        catch { return false; }
+    }
+
+    private bool IgnoredByUser(string path)
+    {
+        try { return _ignored.TryGetValue(path, out var version) && File.GetLastWriteTimeUtc(path) == version; }
+        catch { return false; }
     }
 
     public async Task HandleAsync(ScanResult result, int? pid = null, CancellationToken ct = default)
@@ -47,6 +65,11 @@ public sealed class ThreatHandler
             Log.Info("Threat", $"Excluded by the user — no action and no alert: {result.FilePath}");
             return;
         }
+        if (IgnoredByUser(result.FilePath))
+        {
+            Log.Debug("Threat", $"The user chose to ignore this file: {result.FilePath}");
+            return;
+        }
 
         int effectivePid = pid ?? 0;
         bool behavioral = false;
@@ -60,7 +83,7 @@ public sealed class ThreatHandler
 
                 if (SystemGuard.IsUntouchable(img) && !SystemGuard.IsInQuarantine(img)) continue;
 
-                if (!string.IsNullOrEmpty(img) && _config.ExcludedPaths.Any(p => img.StartsWith(p, StringComparison.OrdinalIgnoreCase))) continue;
+                if (_config.IsExcluded(img) || IsTrustedImage(img)) continue;
                 effectivePid = candidate;
                 behavioral = true;
                 break;
@@ -70,16 +93,18 @@ public sealed class ThreatHandler
         if (behavioral)
         {
             var info = _tracker.GetProcess(effectivePid);
-            string name = $"Behaviour.Suspicious ({threat})";
+            string name = DetectionNames.ForBehaviour(threat);
             Log.Warn("Behavior", $"Process PID {effectivePid} ({info?.Name}) dropped/modified " +
                                  $"known malware: {result.FilePath} -> {name}");
             _notify.Threat("Suspicious process behaviour",
-                info?.ImagePath ?? result.FilePath, "Behaviour.Suspicious", AlertSeverity.High);
+                info?.ImagePath ?? result.FilePath, name, AlertSeverity.High);
 
             await NeutralizeAsync(effectivePid, result.FilePath, name, ct, rollbackFiles: true,
                                   source: "Behaviour");
             return;
         }
+
+        if (_config.BehaviorOnly) threat = DetectionNames.ForBehaviour(threat);
 
         _notify.Threat("Threat detected", result.FilePath, threat,
             result.Verdict == ScanVerdict.Threat ? AlertSeverity.High : AlertSeverity.Medium);
@@ -87,31 +112,101 @@ public sealed class ThreatHandler
                               source: result.Detail ?? "");
     }
 
-    private bool IsExcludedFile(string? path)
-    {
-        if (string.IsNullOrEmpty(path)) return false;
-        var excl = _config.ExcludedPaths;
-        for (int i = 0; i < excl.Count; i++)
-            if (path.StartsWith(excl[i], StringComparison.OrdinalIgnoreCase)) return true;
-        return false;
-    }
+    private bool IsExcludedFile(string? path) => _config.IsExcluded(path);
 
-    public async Task HandleBehaviorAsync(BehaviorAlert alert, ProcessInfo proc,
+    public async Task<bool> HandleBehaviorAsync(BehaviorAlert alert, ProcessInfo proc, BehaviorAction action,
         CancellationToken ct = default)
     {
-        string name = BehaviorThreatName(alert.Category);
+        string name = DetectionNames.ForBehaviour(ThreatId(proc), alert.Category);
         _notify.Threat("Behavioural threat", proc.ImagePath, name, AlertSeverity.High);
+        Log.Info("Behavior", $"{name}: action is {action}");
 
-        var action = _config.BehaviorAction;
-        Log.Info("Behavior", $"{name}: configured action is {action}");
-
-        await NeutralizeAsync(proc.Pid, proc.ImagePath, name, ct,
-                              rollbackFiles: action is BehaviorAction.KillRollback
-                                                    or BehaviorAction.KillRollbackQuarantine,
+        bool done = await NeutralizeAsync(proc.Pid, proc.ImagePath, name, ct,
+                              rollbackFiles: action != BehaviorAction.Kill,
                               source: "Behaviour",
-                              quarantineSource: action == BehaviorAction.KillRollbackQuarantine);
+                              quarantineSource: action == BehaviorAction.KillRollbackQuarantine,
+                              seenAt: proc.StartTime, behaviour: true);
 
         TrySubmitBehavioral(proc.ImagePath, name);
+        return done;
+    }
+
+    public bool Hold(ProcessInfo process)
+    {
+        if (process.Pid <= 4 || process.Pid == Environment.ProcessId || IsCriticalPid(process.Pid)) return false;
+        if (_tracker.IsGone(process.Pid, process.StartTime)) return false;
+        NativeProcess.Suspend(process.Pid);
+        return true;
+    }
+
+    public void Release(int pid) => NativeProcess.Resume(pid);
+
+    public List<int> HoldFamily(ProcessInfo process)
+    {
+        var family = LiveFamily(process.Pid, process.StartTime);
+        foreach (int pid in family) NativeProcess.Suspend(pid);
+        return family;
+    }
+
+    private List<int> LiveFamily(int pid, DateTimeOffset seenAt)
+    {
+        var family = Descendants(pid).ToHashSet();
+        if (!_tracker.IsGone(pid, seenAt)) family.Add(pid);
+        family.RemoveWhere(p => p <= 4 || p == Environment.ProcessId || IsCriticalPid(p));
+        return family.ToList();
+    }
+
+    private static bool IsOwnProcess(string? image)
+        => SystemGuard.IsOwnComponent(image) && !SystemGuard.IsInQuarantine(image);
+
+    private static List<int> Descendants(int pid)
+    {
+        var all = NativeProcess.GetDescendantsLeafFirst(pid);
+        var spared = new HashSet<int>();
+        foreach (int child in all.Where(p => IsOwnProcess(NativeProcess.GetImagePath(p))))
+        {
+            spared.Add(child);
+            spared.UnionWith(NativeProcess.GetDescendantsLeafFirst(child));
+        }
+        all.RemoveAll(spared.Contains);
+        return all;
+    }
+
+    private HashSet<int> Family(int pid)
+    {
+        var family = new HashSet<int>(_tracker.GetProcessTree(pid));
+        foreach (int child in family.Where(p => IsOwnProcess(_tracker.GetProcess(p)?.ImagePath)).ToList())
+        {
+            family.Remove(child);
+            family.ExceptWith(_tracker.GetProcessTree(child));
+        }
+        family.UnionWith(Descendants(pid));
+        family.Add(pid);
+        return family;
+    }
+
+    public async Task<bool> AskToBlockAsync(BehaviorAlert alert, ProcessInfo process, ProcessInfo program, string subject,
+        TimeSpan answerTime, CancellationToken ct)
+    {
+        string name = DetectionNames.ForBehaviour(ThreatId(program), alert.Category);
+        Log.Alert("Behavior", $"{name}: the program is paused and the user is asked what to do (PID {process.Pid}, {subject})");
+        var answer = await Task.Run(() => _bus.AskDecision(subject, name, ct, (int)answerTime.TotalSeconds,
+            process: process.ImagePath, source: "Behaviour", behaviour: true, canAllow: true), ct);
+        Log.Info("Behavior", $"{name}: {(answer == NotifyBus.Decision.NoAnswer ? "no answer, blocking" : $"answer is {answer}")}");
+        return answer != NotifyBus.Decision.Allow;
+    }
+
+    public bool StopCommand(BehaviorAlert alert, ProcessInfo process, ProcessInfo program, string subject)
+    {
+        string name = DetectionNames.ForBehaviour(ThreatId(program), alert.Category);
+        var family = LiveFamily(process.Pid, process.StartTime);
+        foreach (int pid in family) NativeProcess.Suspend(pid);
+        int stopped = family.Count(KillWithRetry);
+        _notify.Action(stopped > 0 ? "Command stopped" : "Command had already finished", process.ImagePath,
+                       $"{name} | started by {subject}");
+        _bus.NotifyAuto(subject, name, stopped > 0 ? "stopped" : "finished", process: process.ImagePath,
+                        source: "Behaviour", behaviour: true);
+        return true;
     }
 
     private void TrySubmitBehavioral(string? filePath, string threat)
@@ -137,41 +232,24 @@ public sealed class ThreatHandler
         catch {  }
     }
 
-    private static string? _malscanPath;
-    private static bool _malscanResolved;
-    private static string? MalscanPathLazy
+    private string ThreatId(ProcessInfo proc)
     {
-        get
-        {
-            if (_malscanResolved) return _malscanPath;
-            _malscanResolved = true;
-            try
-            {
-                var p = Path.Combine(AppContext.BaseDirectory, "malscan.exe");
-                _malscanPath = File.Exists(p) ? p : null;
-            }
-            catch { _malscanPath = null; }
-            return _malscanPath;
-        }
+        var artefact = ScriptBehindProcess(proc.Pid, proc.ImagePath) ?? proc.ImagePath;
+        return SystemGuard.IsUntouchable(artefact) && !string.IsNullOrWhiteSpace(proc.CommandLine)
+            ? DetectionNames.ForText(proc.CommandLine)
+            : DetectionNames.ForFile(artefact);
     }
 
-    private static string BehaviorThreatName(string category)
-    {
-        var c = (category ?? "").Trim();
-        if (c.Length == 0) return "Behaviour.Suspicious";
-        if (c.Contains('.') || c.Contains('@')) return c;   
-        return "Behaviour." + c;
-    }
-
-    private async Task NeutralizeAsync(int? pid, string filePath, string threat,
+    private async Task<bool> NeutralizeAsync(int? pid, string filePath, string threat,
         CancellationToken ct, bool rollbackFiles = false, string source = "",
-        bool quarantineSource = true)
+        bool quarantineSource = true, DateTimeOffset? seenAt = null, bool behaviour = false)
     {
         bool inQuar = SystemGuard.IsInQuarantine(filePath);
         bool fileUntouchable = SystemGuard.IsUntouchableForRepair(filePath) && !inQuar;
 
         int targetPid = pid ?? FindPidByImage(filePath);
         if (targetPid > 0 && IsCriticalPid(targetPid)) targetPid = 0;
+        if (targetPid > 0 && seenAt is { } seen && _tracker.WasReplaced(targetPid, seen)) targetPid = 0;
 
         string offenderImg = (pid.HasValue && pid.Value > 4 && !IsCriticalPid(pid.Value))
             ? NativeProcess.GetImagePath(pid.Value) : "";
@@ -209,31 +287,47 @@ public sealed class ThreatHandler
         if (fileUntouchable && targetPid <= 0)
         {
             Log.Warn("Threat", $"Skipped (system/own file — possible false positive): {filePath}");
-            return;
+            return false;
         }
 
-        var malwarePaths = fileUntouchable ? new List<string>() : CollectMalwarePaths(filePath, targetPid);
+        var malwarePaths = CollectMalwarePaths(filePath, targetPid);
 
-        var killSet = BuildKillSet(targetPid, malwarePaths, filePath);
+        var killSet = BuildKillSet(targetPid, malwarePaths, filePath, seenAt ?? DateTimeOffset.UtcNow);
 
         foreach (var p in killSet) NativeProcess.Suspend(p);
 
-        bool delete;
-        if (_config.RepairMode == RepairMode.Ask)
+        bool delete = !behaviour && _config.RepairMode == RepairMode.Delete;
+        if (!behaviour && _config.RepairMode == RepairMode.Ask)
         {
-            var dec = await Task.Run(() => _bus.AskDecision(filePath, threat, ct, process: offenderImg), ct);
-            delete = dec == NotifyBus.Decision.Delete;
+            NotifyBus.Decision answer;
+            try
+            {
+                answer = await Task.Run(() => _bus.AskDecision(filePath, threat, ct, process: offenderImg,
+                                                               source: source, behaviour: _config.BehaviorOnly), ct);
+            }
+            catch (OperationCanceledException)
+            {
+                foreach (var p in killSet) NativeProcess.Resume(p);
+                throw;
+            }
+            if (answer == NotifyBus.Decision.Ignore)
+            {
+                foreach (var p in killSet) NativeProcess.Resume(p);
+                try { _ignored[filePath] = File.GetLastWriteTimeUtc(filePath); } catch { }
+                Log.Info("Threat", $"The user chose to ignore {threat}: {filePath}");
+                return false;
+            }
+            delete = answer == NotifyBus.Decision.Delete;
         }
-        else
-        {
-            delete = _config.RepairMode == RepairMode.Delete;
-        }
+
+        if (behaviour)
+            foreach (string path in malwarePaths.Append(filePath)) _bombGuard?.NoteStopped(path);
 
         int killed = 0;
         foreach (var p in killSet) if (KillWithRetry(p)) killed++;
 
         int persist = 0;
-        if (malwarePaths.Count > 0)
+        if (malwarePaths.Count > 0 && (!behaviour || rollbackFiles))
         {
             bool deep = TreeTouchedPersistence(targetPid, killSet);
             var cleaner = new PersistenceCleaner(malwarePaths);
@@ -267,6 +361,7 @@ public sealed class ThreatHandler
         var restoredPaths = new List<string>();
         if (rollbackFiles && targetPid > 0)
         {
+            if (behaviour) await Task.Delay(LateEvents, ct);
             rolledBack = RollbackProcessFileChanges(targetPid, threat, delete);
 
             if (_config.AutoRestoreRansomware)
@@ -284,7 +379,14 @@ public sealed class ThreatHandler
             Log.Error("Threat", $"Failed to resolve {unresolved.Count} detected threat(s): {list}");
         }
 
-        try { _bombGuard?.MarkThreat(targetPid, filePath, threat); } catch { }
+        try
+        {
+            _bombGuard?.MarkThreat(targetPid, filePath, threat);
+            foreach (string path in malwarePaths.Append(filePath)) _bombGuard?.NoteStopped(path);
+        }
+        catch (Exception ex) { Log.Debug("Threat", ex.Message); }
+
+        string outcome = Outcome(delete, handled, pending.Count, unresolved.Count, killed, killSet.Count, behaviour);
 
         string actionWord = delete ? "Threat deleted" : "Neutralised";
         string rb = rolledBack > 0 ? $", changes reverted: {rolledBack}" : "";
@@ -323,36 +425,51 @@ public sealed class ThreatHandler
                                 fromBkf: backupResult?.FromBkf ?? 0,
                                 fromVss: backupResult?.FromVss ?? 0,
                                 pid: targetPid, threat: threat, paths: restoredPaths,
-                                filePath: filePath, quarantined: quarantined, deleted: delete);
+                                filePath: filePath, quarantined: quarantined, outcome: outcome,
+                                process: offenderImg, changesReverted: rolledBack);
         }
         _quarantineLog.Value = null;
         _pendingReboot.Value = null;
 
-        if (_config.RepairMode != RepairMode.Ask && !rollbackFiles)
-            _bus.NotifyAuto(filePath, threat, delete ? "delete" : "quarantine",
-                            process: offenderImg, source: source);
+        if (!rollbackFiles && (behaviour || _config.RepairMode != RepairMode.Ask))
+            _bus.NotifyAuto(filePath, threat, outcome, process: offenderImg, source: source,
+                            behaviour: behaviour || _config.BehaviorOnly);
+        return true;
     }
 
-    private List<int> BuildKillSet(int targetPid, List<string> malwarePaths, string filePath)
+    private static string Outcome(bool delete, int handled, int pendingRestart, int unresolved, int killed, int running,
+                                  bool behaviour)
+    {
+        string removal = delete ? "delete" : "quarantine";
+        if (handled > 0) return pendingRestart >= handled ? removal + "-reboot" : removal;
+        if (unresolved > 0 || killed < running) return "failed";
+        if (killed > 0) return "stopped";
+        return behaviour ? "finished" : "failed";
+    }
+
+    private List<int> BuildKillSet(int targetPid, List<string> malwarePaths, string filePath, DateTimeOffset seenAt)
     {
         var kill = new HashSet<int>();
 
         if (targetPid > 0)
         {
-            kill.Add(targetPid);
-            foreach (var d in NativeProcess.GetDescendantsLeafFirst(targetPid)) kill.Add(d);
+            if (!_tracker.IsGone(targetPid, seenAt)) kill.Add(targetPid);
+            kill.UnionWith(Descendants(targetPid));
 
             foreach (var anc in NativeProcess.GetAncestors(targetPid))
             {
                 var img = NativeProcess.GetImagePath(anc);
                 if (IsCriticalPid(anc)) break;
                 if (SystemGuard.IsUntouchable(img) && !SystemGuard.IsInQuarantine(img)) break;
+                if (IsExcludedFile(img) || IsTrustedImage(img)) break;
                 kill.Add(anc);
             }
         }
 
         var imgPaths = new List<string>(malwarePaths);
-        if (!string.IsNullOrEmpty(filePath)) imgPaths.Add(filePath);
+        if (!string.IsNullOrEmpty(filePath) && !SystemGuard.IsUntouchableForRepair(filePath)
+            && !imgPaths.Contains(filePath, StringComparer.OrdinalIgnoreCase))
+            imgPaths.Add(filePath);
         foreach (var p in NativeProcess.FindPidsByImagePaths(imgPaths)) kill.Add(p);
 
         foreach (var p in NativeProcess.FindPidsUnderDirectory(SystemGuard.QuarantineDir)) kill.Add(p);
@@ -364,24 +481,20 @@ public sealed class ThreatHandler
     private List<string> CollectMalwarePaths(string filePath, int targetPid)
     {
         var paths = new List<string>();
-        if (!string.IsNullOrEmpty(filePath) && !SystemGuard.IsUntouchable(filePath))
+        if (!string.IsNullOrEmpty(filePath) && !SystemGuard.IsUntouchableForRepair(filePath))
             paths.Add(filePath);
 
         var script = ScriptBehindProcess(targetPid, filePath);
         if (script != null && !paths.Contains(script, StringComparer.OrdinalIgnoreCase))
+        {
+            Log.Info("Threat", $"Behavioural alert on {Path.GetFileName(filePath)} — "
+                               + $"the artefact is its argument: {script}");
             paths.Add(script);
+        }
 
         return paths;
     }
 
-    /// <summary>The file an interpreter was told to run, when the interpreter itself cannot be touched.</summary>
-    /// <remarks>
-    /// A behavioural alert names the running process, and for wscript, powershell or node that
-    /// process is a signed Windows component - untouchable, so the old collector returned nothing
-    /// and the log said "files: 0". Killing the interpreter leaves the script on disk, ready for
-    /// the next double click. The malicious artefact is the argument, so it is what gets
-    /// quarantined (and stays restorable from quarantine).
-    /// </remarks>
     private string? ScriptBehindProcess(int pid, string imagePath)
     {
         if (pid <= 4) return null;
@@ -395,12 +508,8 @@ public sealed class ThreatHandler
             if (string.IsNullOrEmpty(target)) return null;
             if (string.Equals(target, imagePath, StringComparison.OrdinalIgnoreCase)) return null;
             if (SystemGuard.IsUntouchable(target) || SystemGuard.IsOwnComponent(target)) return null;
-            if (SystemGuard.IsInQuarantine(target)) return null;
-            if (!File.Exists(target)) return null;
-
-            Log.Info("Threat", $"Behavioural alert on {Path.GetFileName(imagePath)} — "
-                               + $"the artefact is its argument: {target}");
-            return target;
+            if (SystemGuard.IsInQuarantine(target) || IsExcludedFile(target)) return null;
+            return File.Exists(target) ? target : null;
         }
         catch { return null; }
     }
@@ -410,26 +519,32 @@ public sealed class ThreatHandler
         try
         {
             if (File.GetCreationTimeUtc(path) >= cutoffUtc) return true;
-            Log.Info("Rollback", $"{path} existed before the attack started — left in place.");
+            Log.Debug("Rollback", $"{path} existed before the attack started — left in place.");
             return false;
         }
         catch { return false; }
     }
 
+    private static readonly TimeSpan BeforeAttack = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan LateEvents = TimeSpan.FromMilliseconds(1500);
+
     private int RollbackProcessFileChanges(int targetPid, string threat, bool delete)
     {
-        var pids = new HashSet<int> { targetPid };
-        foreach (var d in NativeProcess.GetDescendantsLeafFirst(targetPid)) pids.Add(d);
+        var pids = Family(targetPid);
 
-        var created = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var created = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
         var touchedDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         DateTimeOffset attackStart = DateTimeOffset.UtcNow;
 
         foreach (var p in pids)
+        {
+            var started = (_tracker.GetProcess(p)?.StartTime.UtcDateTime ?? DateTime.MinValue.AddDays(1)) - BehaviorAnalyzer.ClockSlack;
             foreach (var ch in _tracker.GetChanges(p))
             {
                 if (string.IsNullOrEmpty(ch.Location)) continue;
-                if (ch.Kind == ChangeKind.FileCreate) created.Add(ch.Location);
+                if (ch.Kind == ChangeKind.FileCreate && !pids.All(member => _tracker.ChangedByAnother(member, ch.Location))
+                    && (!created.TryGetValue(ch.Location, out var earlier) || started < earlier))
+                    created[ch.Location] = started;
                 if (ch.Kind == ChangeKind.FileCreate || ch.Kind == ChangeKind.FileModify
                     || ch.Kind == ChangeKind.FileDelete)
                 {
@@ -438,15 +553,17 @@ public sealed class ThreatHandler
                     if (ch.Timestamp < attackStart) attackStart = ch.Timestamp;
                 }
             }
+        }
 
-        var noteCutoff = attackStart.AddMinutes(-2).UtcDateTime;
+        var noteCutoff = (attackStart - BeforeAttack).UtcDateTime;
 
         int n = 0;
-        foreach (var path in created)
+        foreach (var (path, started) in created)
         {
             if (SystemGuard.IsUntouchable(path) || SystemGuard.IsInQuarantine(path)) continue;
+            if (IsExcludedFile(path)) continue;
             if (!File.Exists(path)) continue;
-            if (!AppearedDuringAttack(path, noteCutoff)) continue;
+            if (!AppearedDuringAttack(path, started > noteCutoff ? started : noteCutoff)) continue;
             if (delete ? DeleteFile(path) : QuarantineFile(path, threat)) n++;
         }
         foreach (var dir in touchedDirs)
@@ -471,8 +588,7 @@ public sealed class ThreatHandler
 
     private IEnumerable<ProcessChange> CollectTreeRegistryChanges(int targetPid)
     {
-        var pids = new HashSet<int> { targetPid };
-        foreach (var d in NativeProcess.GetDescendantsLeafFirst(targetPid)) pids.Add(d);
+        var pids = Family(targetPid);
         var list = new List<ProcessChange>();
         foreach (var p in pids)
             foreach (var ch in _tracker.GetChanges(p))
@@ -484,10 +600,10 @@ public sealed class ThreatHandler
     private async Task<RollbackResult?> RestoreFromBackupEngineAsync(int targetPid, CancellationToken ct,
         List<string> restoredPathsOut)
     {
-        var pids = new HashSet<int> { targetPid };
-        foreach (var d in NativeProcess.GetDescendantsLeafFirst(targetPid)) pids.Add(d);
+        var pids = Family(targetPid);
 
         var modified = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var intact = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         DateTimeOffset earliestChange = DateTimeOffset.UtcNow;
         foreach (var p in pids)
         {
@@ -496,10 +612,15 @@ public sealed class ThreatHandler
                 if (ch.Kind != ChangeKind.FileModify && ch.Kind != ChangeKind.FileDelete) continue;
                 if (string.IsNullOrEmpty(ch.Location)) continue;
                 if (SystemGuard.IsUntouchable(ch.Location)) continue;
-                modified.Add(ch.Location);
                 if (ch.Timestamp < earliestChange) earliestChange = ch.Timestamp;
+                if (modified.Contains(ch.Location) || intact.Contains(ch.Location)) continue;
+                bool kept = pids.All(member => _tracker.ChangedByAnother(member, ch.Location))
+                            || EncryptedDocument.IsReadable(ch.Location, _config.RansomwareDetect.EntropyThreshold);
+                (kept ? intact : modified).Add(ch.Location);
             }
         }
+        if (intact.Count > 0)
+            Log.Info("Backup", $"{intact.Count} document(s) touched by PID {targetPid} are not damaged, their current version stays.");
 
         if (modified.Count == 0)
         {
@@ -517,7 +638,7 @@ public sealed class ThreatHandler
 
         try
         {
-            var since = earliestChange.AddMinutes(-2);
+            var since = earliestChange - BeforeAttack;
             var result = await RunBkmonitorRollbackAsync(bk, modified, since.ToUnixTimeSeconds(), ct);
             if (result == null)
             {
@@ -628,7 +749,7 @@ public sealed class ThreatHandler
             try
             {
                 using var p = System.Diagnostics.Process.GetProcessById(pid);
-                p.Kill(entireProcessTree: true);
+                p.Kill();
                 return true;
             }
             catch (ArgumentException) { return true; }
@@ -642,18 +763,19 @@ public sealed class ThreatHandler
         => _tracker.AllProcesses.FirstOrDefault(p =>
             string.Equals(p.ImagePath, filePath, StringComparison.OrdinalIgnoreCase))?.Pid ?? 0;
 
-    public static bool QuarantineForHips(string path, string ruleName)
+    public static bool QuarantineForHips(string path)
     {
         if (SystemGuard.IsOwnComponent(path)) return false;
 
         if (SystemGuard.IsProtectedPath(path) && Hips.HipsTrust.IsTrustedProgram(path))
             return false;
 
-        var detection = SystemGuard.IsProtectedPath(path)
-            ? "Behaviour.SystemFilesInjection"
-            : $"Behaviour.HIPS.{ruleName.Replace(' ', '_')}";
+        var detection = DetectionNames.ForBehaviour(DetectionNames.ForFile(path),
+            SystemGuard.IsProtectedPath(path) ? "SystemFilesInjection" : null);
         return QuarantineFile(path, detection, allowProtectedPath: true);
     }
+
+    private enum RemovalStep { Done, Retry, Refused }
 
     private static bool QuarantineFile(string path, string detection, bool allowProtectedPath = false)
     {
@@ -667,44 +789,22 @@ public sealed class ThreatHandler
             NativeProcess.Terminate(p);
         }
 
-        string dest = Path.Combine(QuarantineDir, $"{Guid.NewGuid()}.quarantine");
-
-        bool TryOnce(string label)
-        {
-            bool copied = false;
-            try
-            {
-                Directory.CreateDirectory(QuarantineDir);
-                UnlockFile(path);
-                QuarantineCrypto.EncryptFile(path, dest);
-                copied = true;
-                File.Delete(path);
-                QuarantineStore.Record(dest, path, detection);
-                _quarantineLog.Value?.Add((Path.GetFileName(dest), path));
-                Log.Info("Threat", $"Quarantined{label}: {Path.GetFileName(path)}");
-                return true;
-            }
-            catch (Exception ex)
-            {
-                if (copied) { try { File.Delete(dest); } catch { } }
-                Log.Debug("Threat", $"Quarantine{label} failed ({ex.GetType().Name}): {ex.Message}");
-                return false;
-            }
-        }
-
-        if (TryOnce("")) return true;
+        var step = QuarantineVerified(path, detection, "");
+        if (step == RemovalStep.Done) return true;
+        if (step == RemovalStep.Refused) return false;
 
         foreach (var p in NativeProcess.FindPidsByImagePaths(new[] { path }))
         {
             try { NativeProcess.Suspend(p); NativeProcess.Terminate(p); } catch { }
         }
         StopScriptHostsRunning(path);
-        TryResetAcl(path);
-        if (TryOnce(" (after releasing the file)")) return true;
+        step = QuarantineVerified(path, detection, " (after releasing the file)");
+        if (step == RemovalStep.Done) return true;
+        if (step == RemovalStep.Refused) return false;
 
-        if (NativeProcess.ScheduleDeleteOnReboot(path))
+        if (DeferredRemoval.Add(path, detection, quarantine: true))
         {
-            Log.Warn("Threat", $"File locked — deletion scheduled after reboot: {path}");
+            Log.Warn("Threat", $"File locked — it will be quarantined at the next start: {path}");
             _pendingReboot.Value?.Add(path);
             return true;
         }
@@ -713,24 +813,113 @@ public sealed class ThreatHandler
         return false;
     }
 
+    private static RemovalStep QuarantineVerified(string path, string detection, string label)
+    {
+        using var file = VerifiedFile.OpenForRemoval(path, write: false, out var refusal);
+        if (file == null) return Unopened(path, refusal, $"Quarantine{label}");
+
+        string dest = Path.Combine(QuarantineDir, $"{Guid.NewGuid()}.quarantine");
+        bool copied = false;
+        try
+        {
+            Directory.CreateDirectory(QuarantineDir);
+            using (var content = file.OpenRead()) QuarantineCrypto.EncryptStream(content, dest);
+            copied = true;
+
+            if (!file.Delete())
+            {
+                if (!file.ParkForReboot(out _))
+                {
+                    try { File.Delete(dest); } catch { }
+                    Log.Debug("Threat", $"Quarantine{label}: the file could not be removed after copying.");
+                    return RemovalStep.Retry;
+                }
+                Log.Warn("Threat", $"File in use — moved out of its folder, deleted at the next restart: {path}");
+                _pendingReboot.Value?.Add(path);
+            }
+
+            QuarantineStore.Record(dest, path, detection);
+            _quarantineLog.Value?.Add((Path.GetFileName(dest), path));
+            Log.Info("Threat", $"Quarantined{label}: {Path.GetFileName(path)}");
+            return RemovalStep.Done;
+        }
+        catch (Exception ex)
+        {
+            if (copied) { try { File.Delete(dest); } catch { } }
+            Log.Debug("Threat", $"Quarantine{label} failed ({ex.GetType().Name}): {ex.Message}");
+            return RemovalStep.Retry;
+        }
+    }
+
+    private static RemovalStep DeleteVerified(string path)
+    {
+        using var file = VerifiedFile.OpenForRemoval(path, write: false, out var refusal);
+        if (file == null) return Unopened(path, refusal, "Delete");
+
+        if (file.Delete() || file.ParkForReboot(out _))
+        {
+            Log.Info("Threat", $"Deleted: {path}");
+            return RemovalStep.Done;
+        }
+        return RemovalStep.Retry;
+    }
+
+    private static RemovalStep Unopened(string path, FileRefusal refusal, string what)
+    {
+        if (VerifiedFile.IsUnsafe(refusal))
+        {
+            Log.Alert("Threat", $"{what} refused for {path}: {VerifiedFile.Describe(refusal)}.");
+            return RemovalStep.Refused;
+        }
+        if (refusal == FileRefusal.Missing) return RemovalStep.Refused;
+        Log.Debug("Threat", $"{what} could not open {path}: {VerifiedFile.Describe(refusal)}");
+        return RemovalStep.Retry;
+    }
+
     private static bool DeleteFile(string path)
     {
         if (SystemGuard.IsUntouchableForRepair(path)) return false;
         if (!File.Exists(path)) return false;
         try
         {
-            UnlockFile(path);
-            File.Delete(path);
-            Log.Info("Threat", $"Deleted: {path}");
-            return true;
-        }
-        catch (UnauthorizedAccessException)
-        {
-            if (TryResetAcl(path)) { try { File.Delete(path); return true; } catch { } }
-            Log.Error("Threat", $"Access denied to file (delete): {path}");
+            var step = DeleteVerified(path);
+            if (step == RemovalStep.Done) return true;
+            if (step == RemovalStep.Retry && DeferredRemoval.Add(path, "", quarantine: false))
+            {
+                Log.Warn("Threat", $"File locked — it will be deleted at the next start: {path}");
+                _pendingReboot.Value?.Add(path);
+                return true;
+            }
+            Log.Error("Threat", $"Could not delete {path}.");
             return false;
         }
         catch (Exception ex) { Log.Error("Threat", $"Delete error {path}: {ex.Message}"); return false; }
+    }
+
+    public static void ProcessDeferredRemovals()
+    {
+        List<DeferredRemoval.Item> items;
+        try { items = DeferredRemoval.TakeAll(); }
+        catch { return; }
+
+        foreach (var item in items)
+        {
+            try
+            {
+                if (!File.Exists(item.Path) || SystemGuard.IsOwnComponent(item.Path)) continue;
+
+                var step = item.Quarantine
+                    ? QuarantineVerified(item.Path, item.Detection, " (deferred)")
+                    : DeleteVerified(item.Path);
+                if (step != RemovalStep.Retry) continue;
+
+                if (item.Attempts + 1 < DeferredRemoval.MaxAttempts)
+                    DeferredRemoval.Add(item.Path, item.Detection, item.Quarantine, item.Attempts + 1);
+                else
+                    Log.Error("Threat", $"Gave up removing {item.Path} after {DeferredRemoval.MaxAttempts} attempts.");
+            }
+            catch (Exception ex) { Log.Warn("Threat", $"Deferred removal of {item.Path} failed: {ex.Message}"); }
+        }
     }
 
     private static void StopScriptHostsRunning(string path)
@@ -774,28 +963,5 @@ public sealed class ThreatHandler
             }
         }
         catch (Exception ex) { Log.Debug("Threat", $"Holder lookup failed: {ex.Message}"); }
-    }
-
-    private static void UnlockFile(string path)
-    {
-        try { File.SetAttributes(path, FileAttributes.Normal); } catch { }
-    }
-
-    private static bool TryResetAcl(string path)
-    {
-        try
-        {
-            var psi = new System.Diagnostics.ProcessStartInfo("icacls.exe",
-                $"\"{path}\" /reset /Q /C")
-            {
-                UseShellExecute = false, CreateNoWindow = true,
-                RedirectStandardOutput = true, RedirectStandardError = true,
-            };
-            using var p = System.Diagnostics.Process.Start(psi);
-            p?.WaitForExit(4000);
-            UnlockFile(path);
-            return p != null && p.HasExited && p.ExitCode == 0;
-        }
-        catch { return false; }
     }
 }

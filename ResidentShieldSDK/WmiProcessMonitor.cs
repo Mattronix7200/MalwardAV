@@ -70,7 +70,7 @@ public sealed class WmiProcessMonitor : IDisposable
         }
 
         foreach (var target in LolBin.ExtractTargets(name, cmdLine))
-            _scanCallback(new ScanEvent(ScanEventKind.FileCreated,
+            _scanCallback(new ScanEvent(ScanEventKind.LaunchTarget,
                 target, pid, name, DateTimeOffset.UtcNow));
     }
 

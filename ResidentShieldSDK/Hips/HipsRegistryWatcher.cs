@@ -1,4 +1,5 @@
-﻿using Microsoft.Win32;
+﻿using Malward.Engine.Util;
+using Microsoft.Win32;
 
 namespace Malward.ResidentShield.Hips;
 
@@ -372,7 +373,8 @@ public sealed class HipsRegistryWatcher : IDisposable
             if (!DateTime.TryParse(text, System.Globalization.CultureInfo.InvariantCulture,
                                    System.Globalization.DateTimeStyles.RoundtripKind, out var when))
                 return false;
-            return DateTime.UtcNow - when.ToUniversalTime() <= FirewallIntentWindow;
+            var age = DateTime.UtcNow - when.ToUniversalTime();
+            return age >= TimeSpan.Zero && age <= FirewallIntentWindow;
         }
         catch { return false; }
     }
@@ -447,7 +449,12 @@ public sealed class HipsRegistryWatcher : IDisposable
                 Log.Debug("HIPS-Reg", $"Per-user service instance removed by Windows, skipping: {Readable(snapKey)}");
                 return Unchanged();
             }
-            extra = "wpis usunięty";
+            if (!RemovalMatters(ruleId, snapKey, old?.Value))
+            {
+                Log.Debug("HIPS-Reg", $"Removal is not a threat for {ruleId}, skipping: {Readable(snapKey)}");
+                return Unchanged();
+            }
+            extra = Loc.T("wpis usunięty");
         }
         else if (!Worth(ruleId, snapKey, now?.Value ?? "", out extra)) return Unchanged();
 
@@ -481,9 +488,9 @@ public sealed class HipsRegistryWatcher : IDisposable
         string where = Readable(snapKey);
         string detail = change switch
         {
-            Change.Added   => $"Nowy wpis: {where} = {Trim(now!.Value)}",
-            Change.Removed => $"Usunięto wpis: {where} (było: {Trim(old?.Value ?? "")})",
-            _              => $"Zmieniono: {where}: {Trim(old?.Value ?? "")} -> {Trim(now!.Value)}",
+            Change.Added   => Loc.F("Nowy wpis: {0} = {1}", where, Trim(now!.Value)),
+            Change.Removed => Loc.F("Usunięto wpis: {0} (było: {1})", where, Trim(old?.Value ?? "")),
+            _              => Loc.F("Zmieniono: {0}: {1} -> {2}", where, Trim(old?.Value ?? ""), Trim(now!.Value)),
         };
         if (extra != null) detail += $" ({extra})";
 
@@ -566,7 +573,7 @@ public sealed class HipsRegistryWatcher : IDisposable
                     if (machine == null) return false;
                     if (string.Equals(Path.GetFileName(user), Path.GetFileName(machine),
                                       StringComparison.OrdinalIgnoreCase)) return false;
-                    extra = $"przesłania systemowy {machine} przez {user}";
+                    extra = Loc.F("przesłania systemowy {0} przez {1}", machine, user);
                     return true;
                 }
                 case "reg.shell_folders":
@@ -577,12 +584,12 @@ public sealed class HipsRegistryWatcher : IDisposable
                     if (profil == null) return true;
                     if (!cel.StartsWith(profil, StringComparison.OrdinalIgnoreCase))
                     {
-                        extra = $"folder powłoki przekierowany poza profil użytkownika: {cel}";
+                        extra = Loc.F("folder powłoki przekierowany poza profil użytkownika: {0}", cel);
                         return true;
                     }
                     if (IsVolatileArea(cel))
                     {
-                        extra = $"folder powłoki przekierowany w miejsce tymczasowe: {cel}";
+                        extra = Loc.F("folder powłoki przekierowany w miejsce tymczasowe: {0}", cel);
                         return true;
                     }
                     return false;
@@ -625,7 +632,7 @@ public sealed class HipsRegistryWatcher : IDisposable
                         catch { continue; }
                         if (IsVolatileArea(c))
                         {
-                            extra = $"do ścieżki wyszukiwania dopisano katalog tymczasowy: {c}";
+                            extra = Loc.F("do ścieżki wyszukiwania dopisano katalog tymczasowy: {0}", c);
                             return true;
                         }
                     }
@@ -743,6 +750,57 @@ public sealed class HipsRegistryWatcher : IDisposable
     private static bool LooksLikePath(string v) =>
         v.Contains('\\') || v.Contains(".exe", StringComparison.OrdinalIgnoreCase)
                          || v.Contains(".dll", StringComparison.OrdinalIgnoreCase);
+
+    private static readonly HashSet<string> AdditiveOnlyRules = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "reg.appinit", "reg.ifeo", "reg.com_hijack", "reg.shell_ext", "reg.script_host",
+        "reg.active_setup", "reg.dll_loadpoints", "reg.aedebug", "reg.policy_lock",
+        "reg.defender_policy", "reg.proxy",
+    };
+
+    private static readonly HashSet<string> ProtectedServices = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "WinDefend", "WdNisSvc", "WdNisDrv", "WdFilter", "WdBoot", "Sense", "SecurityHealthService",
+        "wscsvc", "mpssvc", "BFE", "EventLog", "wuauserv", "UsoSvc", "WaaSMedicSvc", "VSS", "swprv",
+        "SDRSVC", "wbengine", "CryptSvc", "TrustedInstaller", "Winmgmt", "RpcSs", "RpcEptMapper",
+        "DcomLaunch", "Dhcp", "Dnscache", "nsi", "LSM", "SamSs", "Schedule", "AppIDSvc", "AppID",
+        "Tcpip", "Ndis", "KeyIso", "VaultSvc", "WinHttpAutoProxySvc",
+    };
+
+    private static bool RemovalMatters(string ruleId, string snapKey, string? oldValue)
+    {
+        if (AdditiveOnlyRules.Contains(ruleId)) return false;
+
+        if (ruleId.Equals("reg.session_manager", StringComparison.OrdinalIgnoreCase))
+            return !snapKey.EndsWith("|PendingFileRenameOperations", StringComparison.OrdinalIgnoreCase);
+
+        if (ruleId.Equals("reg.run", StringComparison.OrdinalIgnoreCase))
+        {
+            var target = PathFromCommand(oldValue);
+            return target != null && SystemGuard.IsOwnComponent(target);
+        }
+
+        if (ruleId.Equals("reg.services", StringComparison.OrdinalIgnoreCase)
+            || ruleId.Equals("reg.service_config", StringComparison.OrdinalIgnoreCase))
+        {
+            var name = ServiceNameOf(snapKey);
+            if (name == null) return false;
+            if (ProtectedServices.Contains(name)
+                || name.StartsWith("Malward", StringComparison.OrdinalIgnoreCase)) return true;
+            if (string.IsNullOrWhiteSpace(oldValue) || !LooksLikePath(oldValue)) return false;
+            var raw = Environment.ExpandEnvironmentVariables(oldValue.Trim().Trim('"'));
+            if (raw.StartsWith(@"\??\", StringComparison.Ordinal)) raw = raw[4..];
+            var windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            if (raw.StartsWith(@"\SystemRoot\", StringComparison.OrdinalIgnoreCase))
+                raw = Path.Combine(windows, raw[@"\SystemRoot\".Length..]);
+            else if (raw.StartsWith(@"System32\", StringComparison.OrdinalIgnoreCase))
+                raw = Path.Combine(windows, raw);
+            return raw.StartsWith(windows, StringComparison.OrdinalIgnoreCase)
+                && !raw.Contains(@"\Temp\", StringComparison.OrdinalIgnoreCase);
+        }
+
+        return true;
+    }
 
     private static string? ServiceNameOf(string snapKey)
     {

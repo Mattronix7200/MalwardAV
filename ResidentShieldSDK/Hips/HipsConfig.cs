@@ -9,8 +9,18 @@ public sealed class HipsConfig
     private Dictionary<string, (bool Enabled, HipsRules.Mode Mode)> _state = new(StringComparer.OrdinalIgnoreCase);
     private Dictionary<string, List<string>> _exceptions = new(StringComparer.OrdinalIgnoreCase);
     private List<string> _learned = new();
+    private Dictionary<string, HashSet<string>> _learnedActions = new(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly HashSet<string> OrdinaryActions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Persistence", "SuspiciousWrite", "SuspiciousChain", "ExcessiveChildSpawning", "MassPeCreation",
+        "SelfReplication", "UnsignedModuleLoad", "ReconBurst", "ExplorerTamper", "AccountChange",
+        "LolBinAbuse", "LolBinHiddenScript", "LolBinDownload", "LolBinRemoteScript", "LolBinWmic",
+    };
     private const int LearnedCap = 2000;
-    private DateTime _loadedAt = DateTime.MinValue;
+    private long _checkedTick = long.MinValue;
+    private DateTime _fileStamp = DateTime.MinValue;
+    private bool _fileStampSeen;
 
     public static string DefaultPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
@@ -50,8 +60,10 @@ public sealed class HipsConfig
             string? materializeTier = null;
             string level = "";
             var freshLearned = new List<string>();
+            var freshActions = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
             try
             {
+                _fileStamp = FileStamp();
                 if (File.Exists(_path) && JsonNode.Parse(File.ReadAllText(_path)) is JsonObject o)
                 {
                     bool hasRules = o["rules"] is JsonObject rr && rr.Count > 0;
@@ -61,8 +73,13 @@ public sealed class HipsConfig
                         foreach (var item in la)
                         {
                             var v = item?.GetValue<string>();
-                            if (!string.IsNullOrWhiteSpace(v)) freshLearned.Add(v.Trim());
+                            if (Learnable(v?.Trim())) freshLearned.Add(v!.Trim());
                         }
+                    if (o["learned_actions"] is JsonObject actions)
+                        foreach (var (program, names) in actions)
+                            if (names is JsonArray list && freshLearned.Contains(program, StringComparer.OrdinalIgnoreCase))
+                                freshActions[program] = list.Select(n => n?.GetValue<string>() ?? "")
+                                    .Where(n => n.Length > 0).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
                     if (!string.IsNullOrWhiteSpace(tier)) Tier = tier.Trim().ToLowerInvariant();
                     if (!hasRules && !string.IsNullOrWhiteSpace(tier))
@@ -91,8 +108,13 @@ public sealed class HipsConfig
             }
             catch {  }
             if (materializeTier != null) Tier = materializeTier.Trim().ToLowerInvariant();
+            string previousLevel = Level;
             Level = level.Length > 0 ? level : DefaultLevelFor(Tier);
+            if (_fileStampSeen && previousLevel != Level)
+                Log.Info("HIPS", $"Protection level changed: {previousLevel} -> {Level}");
+            _fileStampSeen = true;
             _learned = freshLearned;
+            _learnedActions = freshActions;
 
             HipsTrust.TrustSignedInUserArea = Tier is "low" or "medium";
             if (materializeTier != null)
@@ -124,7 +146,7 @@ public sealed class HipsConfig
 
             _state = fresh;
             _exceptions = freshEx;
-            _loadedAt = DateTime.UtcNow;
+            _checkedTick = Environment.TickCount64;
 
             if (materializeTier != null)
             {
@@ -135,7 +157,6 @@ public sealed class HipsConfig
                     Log.Info("HIPS", $"Rules set according to tier \"{materializeTier}\": {on}/{fresh.Count} enabled.");
                 }
                 catch (Exception ex) { Log.Warn("HIPS", $"Failed to save tier rules: {ex.Message}"); }
-                _loadedAt = DateTime.UtcNow;
             }
         }
     }
@@ -147,14 +168,25 @@ public sealed class HipsConfig
 
     private void RefreshIfStale()
     {
-        if ((DateTime.UtcNow - _loadedAt) < TimeSpan.FromSeconds(5)) return;
+        long now = Environment.TickCount64;
+        if (_checkedTick != long.MinValue && now - _checkedTick < 5000) return;
+        _checkedTick = now;
+        ReloadIfChanged();
+    }
+
+    private void ReloadIfChanged()
+    {
         try
         {
-            if (!File.Exists(_path)) { _loadedAt = DateTime.UtcNow; return; }
-            if (File.GetLastWriteTimeUtc(_path) > _loadedAt.AddSeconds(-5)) Load();
-            else _loadedAt = DateTime.UtcNow;
+            if (FileStamp() != _fileStamp) Load();
         }
-        catch { _loadedAt = DateTime.UtcNow; }
+        catch { }
+    }
+
+    private DateTime FileStamp()
+    {
+        try { return File.Exists(_path) ? File.GetLastWriteTimeUtc(_path) : DateTime.MinValue; }
+        catch { return DateTime.MinValue; }
     }
 
     private static HipsRules.Mode ParseMode(string? s) => s?.ToLowerInvariant() switch
@@ -237,6 +269,7 @@ public sealed class HipsConfig
         if (string.IsNullOrWhiteSpace(path)) return;
         lock (_lock)
         {
+            ReloadIfChanged();
             if (!_exceptions.TryGetValue(ruleId, out var list))
                 _exceptions[ruleId] = list = new List<string>();
             if (list.Any(e => string.Equals(e, path, StringComparison.OrdinalIgnoreCase))) return;
@@ -249,6 +282,7 @@ public sealed class HipsConfig
     {
         lock (_lock)
         {
+            ReloadIfChanged();
             if (!_exceptions.TryGetValue(ruleId, out var list)) return;
             list.RemoveAll(e => string.Equals(e, path, StringComparison.OrdinalIgnoreCase));
             if (list.Count == 0) _exceptions.Remove(ruleId);
@@ -256,36 +290,25 @@ public sealed class HipsConfig
         }
     }
 
-    public (HipsRules.Rule Rule, HipsRules.Mode Mode)? Decide(string detector, string? path = null)
+    public (HipsRules.Rule Rule, HipsRules.Mode Mode)? ActiveRule(string detector, string? path, out bool silenced)
     {
+        silenced = false;
         if (!Enabled) return null;
         foreach (var rule in HipsRules.ForDetector(detector))
         {
+            silenced = true;
             var (on, mode) = StateOf(rule.Id);
             if (!on) continue;
             if (IsExcepted(rule.Id, path)) return null;
-            if (LevelNow != "low" && IsLearned(path) && !IsKnownThreat(path)) return null;
-            return (rule, EffectiveMode(mode, path));
+            silenced = false;
+            return (rule, mode);
         }
         return null;
     }
 
-    public string LevelNow { get { RefreshIfStale(); return Level; } }
+    public bool Covers(string detector, string? path) => ActiveRule(detector, path, out _) != null;
 
-    public HipsRules.Mode EffectiveMode(HipsRules.Mode configured, string? path)
-    {
-        switch (LevelNow)
-        {
-            case "medium":
-                return HipsRules.Mode.Ask;
-            case "low":
-                if (IsKnownThreat(path)) return HipsRules.Mode.Ask;
-                Learn(path);
-                return HipsRules.Mode.Log;
-            default:
-                return configured;
-        }
-    }
+    public string LevelNow { get { RefreshIfStale(); return Level; } }
 
     public static bool IsKnownThreat(string? path)
     {
@@ -296,30 +319,49 @@ public sealed class HipsConfig
 
     public bool IsAppExcepted(string? path) => IsExcepted("*", path);
 
-    public bool IsLearned(string? path)
+    public static bool Learnable(string? path)
     {
-        if (string.IsNullOrWhiteSpace(path)) return false;
-        RefreshIfStale();
-        lock (_lock)
-            return _learned.Any(l => string.Equals(l, path, StringComparison.OrdinalIgnoreCase));
+        if (string.IsNullOrWhiteSpace(path) || !Path.IsPathRooted(path)) return false;
+        if (LolBin.IsInterpreter(Path.GetFileName(path))) return false;
+        var windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        if (!string.IsNullOrEmpty(windows)
+            && path.StartsWith(windows.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase)) return false;
+        return true;
     }
 
-    public void Learn(string? path)
+    public bool IsLearned(string? path, string action)
     {
-        if (string.IsNullOrWhiteSpace(path) || !Path.IsPathRooted(path)) return;
-        try
-        {
-            if (File.Exists(_path) && File.GetLastWriteTimeUtc(_path) > _loadedAt) Load();
-        }
-        catch { }
+        if (!Learnable(path)) return false;
+        RefreshIfStale();
+        lock (_lock) return Remembers(path!, action);
+    }
+
+    private bool Remembers(string path, string action)
+        => _learned.Contains(path, StringComparer.OrdinalIgnoreCase)
+           && (!_learnedActions.TryGetValue(path, out var actions) || actions.Contains(action));
+
+    public void Learn(string? path, string action)
+    {
+        if (!Learnable(path) || !OrdinaryActions.Contains(action)) return;
         lock (_lock)
         {
-            if (_learned.Any(l => string.Equals(l, path, StringComparison.OrdinalIgnoreCase))) return;
-            if (_learned.Count >= LearnedCap) _learned.RemoveAt(0);
-            _learned.Add(path.Trim());
+            ReloadIfChanged();
+            path = path!.Trim();
+            if (Remembers(path, action)) return;
+            if (_learnedActions.TryGetValue(path, out var actions)) actions.Add(action);
+            else
+            {
+                if (_learned.Count >= LearnedCap)
+                {
+                    _learnedActions.Remove(_learned[0]);
+                    _learned.RemoveAt(0);
+                }
+                _learned.Add(path);
+                _learnedActions[path] = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { action };
+            }
             WriteFile(Enabled, _state, _exceptions);
         }
-        Log.Info("HIPS", $"Learning mode: added an automatic rule for {path}");
+        Log.Info("HIPS", $"Learning mode: added an automatic rule for {path} ({action})");
     }
 
     public void Save(bool enabled, IEnumerable<(string Id, bool On, string Mode)> rules)
@@ -387,6 +429,11 @@ public sealed class HipsConfig
         foreach (var l in _learned) learned.Add(l);
         o["learned"] = learned;
 
+        var actions = new JsonObject();
+        foreach (var (program, names) in _learnedActions)
+            actions[program] = new JsonArray(names.Select(n => (JsonNode?)JsonValue.Create(n)).ToArray());
+        o["learned_actions"] = actions;
+
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
@@ -396,6 +443,7 @@ public sealed class HipsConfig
         {
             Log.Warn("HIPS", $"Failed to save settings to {_path}: {werr.GetType().Name}: {werr.Message}");
         }
-        _loadedAt = DateTime.UtcNow;
+        _fileStamp = FileStamp();
+        _checkedTick = Environment.TickCount64;
     }
 }

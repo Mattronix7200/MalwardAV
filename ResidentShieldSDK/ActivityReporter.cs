@@ -65,6 +65,7 @@ public sealed class ActivityReporter : IDisposable
                            System.Text.Json.Nodes.JsonObject? undo = null,
                            System.Text.Json.Nodes.JsonObject? fix = null)
     {
+        if (action == "stop") Interlocked.Increment(ref _blockedTotal);
         try
         {
             var dir = Path.Combine(
@@ -82,9 +83,8 @@ public sealed class ActivityReporter : IDisposable
                 ["detail"] = description,
                 ["action"] = action,
             };
-            if (undo != null) rec["undo"] = undo;
-
-            if (fix != null) rec["fix"] = fix;
+            if (undo != null) rec["undo"] = Hips.HipsRequests.Issue(undo);
+            if (fix != null) rec["fix"] = Hips.HipsRequests.Issue(fix);
             var line = JsonText.Compact(rec);
 
             var file = Path.Combine(dir, "hips-events.jsonl");

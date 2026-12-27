@@ -39,7 +39,10 @@ public sealed class ModuleSupervisor : BackgroundService
         {
             SettingsPath = () => ModuleBridge.NetworkInstalled ? ModuleBridge.NetworkConfigPath() : "",
 
-            IgnoredKeys = new[] { "exclusions" },
+            IgnoredKeys = new[]
+            {
+                "exclusions", "app_filter_mode", "app_filter_list", "websocket_filtering", "http2_inspection", "block_quic",
+            },
             ModuleFile = "netmonitor.dll",
         };
         _backup   = new Slot("Backup", CreateBackup)
@@ -210,7 +213,7 @@ public sealed class ModuleSupervisor : BackgroundService
                 return;
             }
 
-            if (DateTime.UtcNow < slot.NextAttemptUtc) return;
+            if (DateTime.UtcNow < slot.NextAttemptUtc && slot.NextAttemptUtc - DateTime.UtcNow <= RetryMax) return;
 
             IHostedService? instance = null;
             try

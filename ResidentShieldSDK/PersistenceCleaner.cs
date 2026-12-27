@@ -43,7 +43,8 @@ public sealed class PersistenceCleaner
         try
         {
             using var sha = System.Security.Cryptography.SHA256.Create();
-            using var fs = System.IO.File.OpenRead(path);
+            using var fs = new System.IO.FileStream(path, System.IO.FileMode.Open, System.IO.FileAccess.Read,
+                System.IO.FileShare.ReadWrite | System.IO.FileShare.Delete);
             return Convert.ToHexString(sha.ComputeHash(fs));
         }
         catch { return null; }

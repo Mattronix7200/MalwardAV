@@ -28,9 +28,7 @@ internal sealed class VdebReader : IDisposable
 
     public VdebReader(string vdebPath, int shardCacheCapacity = 16)
     {
-        _mmf = MemoryMappedFile.CreateFromFile(
-            vdebPath, FileMode.Open, mapName: null, capacity: 0,
-            MemoryMappedFileAccess.Read);
+        _mmf = Malward.Engine.Vdeb.DatabaseFile.Map(vdebPath);
 
         using var hv = _mmf.CreateViewAccessor(0, HEADER_SIZE, MemoryMappedFileAccess.Read);
 

@@ -96,6 +96,15 @@ public sealed class ShieldConfig
     [JsonPropertyName("pre_launch_timeout_sec")]
     public int PreLaunchTimeoutSec { get; set; } = 8;
 
+    [JsonPropertyName("scan_trigger")]
+    public string ScanTrigger { get; set; } = "write";
+
+    [JsonIgnore]
+    public bool ScanOnWrite => (ScanTrigger ?? "").Trim().ToLowerInvariant() is not ("read" or "execute");
+
+    [JsonIgnore]
+    public bool ScanOnRead => (ScanTrigger ?? "").Trim().ToLowerInvariant() is "read" or "read_write";
+
     [JsonPropertyName("scan_on_startup")]
     public bool AutoScanOnStartup     { get; set; } = false;
 
@@ -204,6 +213,29 @@ public sealed class ShieldConfig
         Exclusions.Where(e => e.Scope is "shield" or "both")
                   .Select(e => e.Path).Where(p => !string.IsNullOrWhiteSpace(p)).ToList();
 
+    private sealed record ExclusionSnapshot(List<ExclusionEntry> Source, int Count, string[] Paths, HashSet<string> Names);
+    private ExclusionSnapshot? _excluded;
+
+    public bool IsExcluded(string? path)
+    {
+        if (string.IsNullOrEmpty(path)) return false;
+        var known = _excluded;
+        if (known is null || !ReferenceEquals(known.Source, Exclusions) || known.Count != Exclusions.Count)
+        {
+            var all = ExcludedPaths.Select(p => p.Trim()).ToList();
+            _excluded = known = new ExclusionSnapshot(Exclusions, Exclusions.Count,
+                all.Where(p => p.Contains('\\')).ToArray(),
+                all.Where(p => !p.Contains('\\')).ToHashSet(StringComparer.OrdinalIgnoreCase));
+        }
+        foreach (var entry in known.Paths)
+            if (Covers(entry, path)) return true;
+        return known.Names.Count > 0 && known.Names.Contains(Path.GetFileName(path));
+    }
+
+    private static bool Covers(string entry, string path)
+        => path.StartsWith(entry, StringComparison.OrdinalIgnoreCase)
+           && (path.Length == entry.Length || entry[^1] == '\\' || path[entry.Length] == '\\');
+
     public static List<ExclusionEntry> DefaultExclusions()
     {
         var list = new List<ExclusionEntry>();
@@ -262,6 +294,17 @@ public sealed class ShieldConfig
         }
     }
 
+    [JsonPropertyName("settings_revision")]
+    public int SettingsRevision { get; set; }
+
+    private const int CurrentRevision = 2;
+
+    private void Upgrade()
+    {
+        if (SettingsRevision < 2) BehaviorFileTrackingEnabled = true;
+        SettingsRevision = CurrentRevision;
+    }
+
     [JsonPropertyName("ransomware_file_threshold")]
     public int RansomwareFileThreshold { get; set; } = 25;
 
@@ -271,8 +314,6 @@ public sealed class ShieldConfig
     [JsonPropertyName("ransomware_detect")]
     public RansomwareDetectFlags RansomwareDetect { get; set; } = new();
 
-    [JsonPropertyName("backup_engine_pipe")]
-    public string BackupEnginePipe { get; set; } = "malward-backup";
 
     [JsonPropertyName("boot_backup")]
     public bool BootBackup { get; set; } = true;
@@ -311,6 +352,7 @@ public sealed class ShieldConfig
                 var raw = File.ReadAllText(target);
                 var cfg = JsonSerializer.Deserialize<ShieldConfig>(raw, JsonOpts) ?? new();
                 cfg.StripLegacySystemExclusions();
+                cfg.Upgrade();
 
                 try { cfg.Save(target); }
                 catch (Exception ex)
@@ -332,7 +374,7 @@ public sealed class ShieldConfig
             return new ShieldConfig();
         }
 
-        var defaults = new ShieldConfig();
+        var defaults = new ShieldConfig { SettingsRevision = CurrentRevision };
         defaults.Save(target);
         Console.WriteLine($"[Config] Created default file: {target}");
         return defaults;

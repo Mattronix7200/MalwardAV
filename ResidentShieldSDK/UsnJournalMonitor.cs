@@ -212,14 +212,7 @@ public sealed class UsnJournalMonitor : IDisposable
         return !string.IsNullOrEmpty(ext) && _watchedSet.Contains(ext);
     }
 
-    private bool IsExcluded(string fullPath)
-    {
-        var excl = _config.ExcludedPaths;
-        for (int i = 0; i < excl.Count; i++)
-            if (fullPath.StartsWith(excl[i], StringComparison.OrdinalIgnoreCase))
-                return true;
-        return false;
-    }
+    private bool IsExcluded(string fullPath) => _config.IsExcluded(fullPath);
 
     private static SafeFileHandle OpenVolume(string volume)
 

@@ -1,3 +1,4 @@
+using Malward.Engine.Util;
 using System.Runtime.InteropServices;
 
 namespace Malward.ResidentShield.Hips;
@@ -95,9 +96,9 @@ public sealed class HipsInjectionWatcher : IDisposable
         var rule = HipsRules.ById(RuleId);
         if (rule == null) return;
 
-        string detail = $"Proces {Path.GetFileName(image)} (PID {pid}) trzyma uchwyt do lsass.exe " +
-                        $"z prawem odczytu pamięci (0x{access:X}) — typowe dla wykradania poświadczeń. " +
-                        $"Program: {image}";
+        string detail = Loc.F("Proces {0} (PID {1}) trzyma uchwyt do lsass.exe z prawem odczytu pamięci (0x{2}) — "
+                              + "typowe dla wykradania poświadczeń. Program: {3}",
+                              Path.GetFileName(image), pid, access.ToString("X"), image);
         string action = mode == HipsRules.Mode.Block ? "block" : mode == HipsRules.Mode.Log ? "log" : "ask";
         _activity.ReportHips(RuleId, rule.Name, Path.GetFileName(image), image, detail, action);
 

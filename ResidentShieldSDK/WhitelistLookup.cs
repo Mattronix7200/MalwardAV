@@ -1,4 +1,6 @@
-using Malward.ResidentShield.Vdeb;
+using Malward.Engine.Util;
+using Malward.Engine.Vdeb;
+using VdebReader = Malward.ResidentShield.Vdeb.VdebReader;
 
 namespace Malward.ResidentShield;
 
@@ -10,7 +12,7 @@ public sealed class WhitelistLookup : IDisposable
     private DateTime    _readerModTime;
     private readonly object _lock = new();
 
-    private readonly HashOverlay _overlay = new(HashOverlay.DataDirPath("rf-whitelist-overlay.txt"));
+    private readonly HashOverlay _overlay = new(Paths.DataDir, StreamlinePack.Trusted);
 
     public WhitelistLookup(string? explicitPath = null)
     {

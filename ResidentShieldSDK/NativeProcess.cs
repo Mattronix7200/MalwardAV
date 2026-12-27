@@ -71,6 +71,13 @@ public static class NativeProcess
         return list;
     }
 
+    public static int GetParentPid(int pid)
+    {
+        foreach (var (p, parent, _) in Snapshot())
+            if (p == pid) return parent;
+        return 0;
+    }
+
     public static List<int> GetAncestors(int pid, int maxDepth = 12)
     {
         var snap = Snapshot();
@@ -136,7 +143,7 @@ public static class NativeProcess
     {
         IntPtr h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, false, pid);
         if (h == IntPtr.Zero)
-            return true;
+            return Marshal.GetLastWin32Error() == ERROR_INVALID_PARAMETER;
         try
         {
             TerminateProcess(h, 1);
@@ -160,6 +167,18 @@ public static class NativeProcess
         finally { CloseHandle(h); }
     }
 
+    public static DateTimeOffset? StartedAt(int pid)
+    {
+        IntPtr h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (h == IntPtr.Zero) return null;
+        try { return GetProcessTimes(h, out long created, out _, out _, out _) ? DateTimeOffset.FromFileTime(created).ToUniversalTime() : null; }
+        catch (ArgumentOutOfRangeException) { return null; }
+        finally { CloseHandle(h); }
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetProcessTimes(IntPtr process, out long created, out long exited, out long kernel, out long user);
+
     private const uint  TH32CS_SNAPPROCESS = 0x00000002;
     private static readonly IntPtr INVALID_HANDLE_VALUE = new(-1);
 
@@ -167,6 +186,7 @@ public static class NativeProcess
     private const int PROCESS_SUSPEND_RESUME              = 0x0800;
     private const int PROCESS_QUERY_LIMITED_INFORMATION   = 0x1000;
     private const int SYNCHRONIZE                         = 0x00100000;
+    private const int ERROR_INVALID_PARAMETER             = 87;
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct PROCESSENTRY32
@@ -211,17 +231,6 @@ public static class NativeProcess
 
     [DllImport("ntdll.dll")] private static extern int NtSuspendProcess(IntPtr h);
     [DllImport("ntdll.dll")] private static extern int NtResumeProcess(IntPtr h);
-
-    private const uint MOVEFILE_DELAY_UNTIL_REBOOT = 0x4;
-
-    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-    private static extern bool MoveFileEx(string existing, string? newName, uint flags);
-
-    public static bool ScheduleDeleteOnReboot(string path)
-    {
-        try { return MoveFileEx(path, null, MOVEFILE_DELAY_UNTIL_REBOOT); }
-        catch { return false; }
-    }
 
     private const int TOKEN_ADJUST_PRIVILEGES = 0x0020;
     private const int TOKEN_QUERY             = 0x0008;

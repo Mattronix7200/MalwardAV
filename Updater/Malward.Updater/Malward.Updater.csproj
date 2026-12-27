@@ -32,4 +32,8 @@
     <PackageReference Include="System.IO.FileSystem.AccessControl" Version="5.0.0" />
   </ItemGroup>
 
+  <ItemGroup>
+    <Compile Include="..\..\ResidentShieldSDK\ProgramDataLock.cs" Link="Shared\ProgramDataLock.cs" />
+  </ItemGroup>
+
 </Project>

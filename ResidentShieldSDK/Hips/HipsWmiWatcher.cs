@@ -1,3 +1,4 @@
+using Malward.Engine.Util;
 using System.Management;
 
 namespace Malward.ResidentShield.Hips;
@@ -118,7 +119,7 @@ public sealed class HipsWmiWatcher : IDisposable
         if (!_hips.Enabled || !on) return false;
 
         var where = key.Replace('|', ' ');
-        string detail = $"Nowa subskrypcja WMI — {description}";
+        string detail = Loc.F("Nowa subskrypcja WMI — {0}", description);
 
         if (_hips.IsExcepted(RuleId, where) || _hips.IsExcepted(RuleId, description))
         {

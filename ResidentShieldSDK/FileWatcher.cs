@@ -113,12 +113,7 @@ public sealed class FileWatcher : IDisposable
                 return false;
         }
 
-        var excl = _config.ExcludedPaths;
-        for (int i = 0; i < excl.Count; i++)
-            if (fullPath.StartsWith(excl[i], StringComparison.OrdinalIgnoreCase))
-                return false;
-
-        return true;
+        return !_config.IsExcluded(fullPath);
     }
 
     private void Dispatch(ScanEventKind kind, string path)

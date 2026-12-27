@@ -46,7 +46,7 @@ public static class QuarantineCrypto
         EncryptStream(src, destPath);
     }
 
-    private static void EncryptStream(Stream source, string destPath)
+    public static void EncryptStream(Stream source, string destPath)
     {
         byte[] salt = RandomNumberGenerator.GetBytes(SaltLen);
         byte[] iv = RandomNumberGenerator.GetBytes(IvLen);
