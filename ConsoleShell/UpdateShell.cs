@@ -66,6 +66,7 @@ public static class UpdateShell
         var started = DateTime.Now;
         var gate = new object();
         var lastDraw = DateTime.MinValue;
+        string printed = "";
 
         void Draw(bool force)
         {
@@ -78,7 +79,8 @@ public static class UpdateShell
 
                 if (!screen.Live)
                 {
-                    screen.Output.WriteLine(headline);
+                    if (headline == printed) return;
+                    screen.Output.WriteLine(printed = headline);
                     return;
                 }
 
@@ -181,7 +183,7 @@ public static class UpdateShell
 
         Draw(true);
 
-        if (!screen.Live) { screen.Output.WriteLine(headline); return exit; }
+        if (!screen.Live) return exit;
         try { if (!Console.IsInputRedirected) screen.WaitKey(); } catch { }
         return exit;
     }

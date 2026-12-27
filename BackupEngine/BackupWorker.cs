@@ -16,6 +16,16 @@ public sealed class BackupWorker : BackgroundService
             return;
         }
 
+        var lease = WatchLease.TryTake();
+        if (lease == null) Log.Info("Watch", "Another process already watches the files - waiting for it to finish.");
+        while (lease == null)
+        {
+            try { await Task.Delay(TimeSpan.FromSeconds(30), stoppingToken); }
+            catch (OperationCanceledException) { return; }
+            lease = WatchLease.TryTake();
+        }
+
+        using var held = lease;
         Log.Info("Watch", "File-change watch started inside the service process.");
 
         FileWatcher? watcher = null;
@@ -26,9 +36,10 @@ public sealed class BackupWorker : BackgroundService
 
             while (!stoppingToken.IsCancellationRequested)
             {
+                List<string> ready = new();
                 try
                 {
-                    var ready = watcher.DrainReady();
+                    ready = watcher.DrainReady();
                     if (ready.Count > 0)
                     {
                         Guid id;
@@ -46,7 +57,11 @@ public sealed class BackupWorker : BackgroundService
                         TrimWorkingSet();
                     }
                 }
-                catch (Exception ex) { Log.Warn("Watch", ex.Message); }
+                catch (Exception ex)
+                {
+                    watcher.Requeue(ready);
+                    Log.Warn("Watch", $"{ex.Message} - {ready.Count} file(s) will be tried again in 5 minutes");
+                }
 
                 try { await Task.Delay(TimeSpan.FromSeconds(10), stoppingToken); }
                 catch (OperationCanceledException) { break; }

@@ -30,40 +30,39 @@ internal sealed class BkfFile : IDisposable
     public void Open(bool readOnly = false)
     {
         _readOnly = readOnly;
-        Directory.CreateDirectory(System.IO.Path.GetDirectoryName(_path)!);
-
-        if (!File.Exists(_path))
+        NetworkTarget.Run(_path, () =>
         {
+            if (File.Exists(_path)) return true;
             if (readOnly) throw new FileNotFoundException("BKF nie istnieje (read-only open).", _path);
+            Directory.CreateDirectory(System.IO.Path.GetDirectoryName(_path)!);
             CreateEmpty();
-        }
+            return true;
+        });
 
         var access = readOnly ? FileAccess.Read : FileAccess.ReadWrite;
         var share  = readOnly ? FileShare.ReadWrite : FileShare.Read;
 
         Exception? lastError = null;
-        for (int attempt = 0; attempt < 5; attempt++)
+        int attempts = readOnly ? 5 : 120;
+        for (int attempt = 0; attempt < attempts; attempt++)
         {
             try
             {
-                _fs = new FileStream(_path, FileMode.Open, access, share, bufferSize: 64 * 1024);
+                _fs = NetworkTarget.Run(_path, () => new FileStream(_path, FileMode.Open, access, share, bufferSize: 64 * 1024));
                 lastError = null;
                 break;
             }
-            catch (IOException ex)
+            catch (IOException ex) when (NetworkTarget.ReasonOf(ex, false) == "other")
             {
                 lastError = ex;
-                Log.Warn("BKF", $"Open attempt {attempt + 1}/5 failed ({ex.Message}) — retry in 500ms");
+                if (attempt == 0) Log.Warn("BKF", $"{_path} is in use ({ex.Message}) - waiting for up to {attempts / 2} s");
                 Thread.Sleep(500);
             }
         }
         if (lastError != null)
         {
             throw new IOException(
-                $"Nie udało się otworzyć {_path} po 5 próbach. " +
-                "Inna instancja BackupEngine może wciąż trzymać plik. " +
-                "Sprawdź Task Manager / Get-Process bkmonitor i zakończ stare procesy.",
-                lastError);
+                $"{_path} is still in use by another process.", lastError);
         }
 
         var hbuf = new byte[HeaderSize];
@@ -86,6 +85,7 @@ internal sealed class BkfFile : IDisposable
         }
 
         if (_header.Version < BkfFormat.Version && !readOnly) UpgradeIndexLayout();
+        else if (!readOnly) DropUnfinishedTail();
 
         Log.Debug("BKF", $"Opened {_path}: snapshots={_index.Count}, size={_fs.Length:N0} B");
     }
@@ -153,6 +153,15 @@ internal sealed class BkfFile : IDisposable
         catch (Exception ex) { Log.Warn("BKF", $"Index upgrade failed: {ex.Message}"); }
     }
 
+    private void DropUnfinishedTail()
+    {
+        if (_fs == null || _header.IndexOffset < HeaderSize) return;
+        long end = _header.IndexOffset + (long)_header.SnapCount * IndexEntrySize;
+        if (_fs.Length <= end) return;
+        Log.Info("BKF", $"{_path}: removed {_fs.Length - end:N0} B left by an unfinished backup.");
+        _fs.SetLength(end);
+    }
+
     private static bool EntryLooksSane(IndexEntry e, long fileLength)
     {
         if (e.SnapId == Guid.Empty) return false;
@@ -208,6 +217,7 @@ internal sealed class BkfFile : IDisposable
 
         long doneBytes = 0;
         bool cancelled = false;
+        void Undo() { lock (_lock) { try { _fs?.SetLength(chunksStartOffset); } catch { } } }
 
         foreach (var path in paths)
         {
@@ -250,11 +260,13 @@ internal sealed class BkfFile : IDisposable
 
                 if (processedCount % 50 == 0) GC.Collect(0);
             }
+            catch (BackupTargetException) { Undo(); throw; }
             catch (Exception ex) { Log.Debug("BKF", $"skip {path}: {ex.Message}"); }
         }
 
         if (cancelled)
         {
+            Undo();
             Log.Info("BKF", $"AppendSnapshot cancelled after {processedCount} file(s) — "
                             + "nothing was added to the index.");
             return Guid.Empty;
@@ -341,8 +353,7 @@ internal sealed class BkfFile : IDisposable
         byte[] sha256;
         try
         {
-            using var fileFs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
-                                               64 * 1024, FileOptions.SequentialScan);
+            using var fileFs = UserFile.OpenRead(path, 64 * 1024, FileOptions.SequentialScan);
             using var sha = SHA256.Create();
             using var outMs = new MemoryStream();
             var buf = new byte[256 * 1024];
@@ -384,7 +395,11 @@ internal sealed class BkfFile : IDisposable
         {
             if (_fs == null) throw new InvalidOperationException("BKF not open.");
 
-            _fs.Write(envelope, 0, envelope.Length);
+            try { _fs.Write(envelope, 0, envelope.Length); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                throw new BackupTargetException($"Cannot write to {_path}: {ex.Message}", ex);
+            }
             chunkLen = envelope.Length;
         }
         envelope = null!;
@@ -451,7 +466,7 @@ internal sealed class BkfFile : IDisposable
             long metaEnvOffset = trailerOffset - metaEnvLen;
             metaEnvelope = new byte[metaEnvLen];
             _fs.Position = metaEnvOffset;
-            _fs.Read(metaEnvelope, 0, (int)metaEnvLen);
+            _fs.ReadExactly(metaEnvelope, 0, (int)metaEnvLen);
         }
         var meta = _crypto.Decrypt(metaEnvelope, snapId.ToByteArray());
 
@@ -487,7 +502,7 @@ internal sealed class BkfFile : IDisposable
             SnapId = snapId, ParentId = parentId, TimestampMs = ts, Trigger = trig,
             Compression = compression,
             Files = entries, BodyBytes = Array.Empty<byte>(),
-            ChunksAreaOffset = (int)snapStart,
+            ChunksAreaOffset = snapStart,
         };
     }
 
@@ -499,7 +514,7 @@ internal sealed class BkfFile : IDisposable
             if (_fs == null) throw new InvalidOperationException("BKF not open.");
             chunkEnvelope = new byte[entry.ChunkLength];
             _fs.Position = snap.ChunksAreaOffset + entry.ChunkOffset;
-            _fs.Read(chunkEnvelope, 0, (int)entry.ChunkLength);
+            _fs.ReadExactly(chunkEnvelope, 0, (int)entry.ChunkLength);
         }
         var compressed = _crypto.Decrypt(chunkEnvelope, snap.SnapId.ToByteArray());
         chunkEnvelope = null!;
@@ -524,40 +539,48 @@ internal sealed class BkfFile : IDisposable
             if (survivors.Count == _index.Count) return false;
 
             var tmpPath = _path + ".compact.tmp";
-            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            NetworkTarget.Run(_path, () => { try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { } return true; });
 
             var newIndex = new List<IndexEntry>(survivors.Count);
-            using (var dst = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20))
+            try
             {
-                dst.Write(new byte[HeaderSize], 0, HeaderSize);
-                long writeOff = HeaderSize;
-                var buf = new byte[1 << 20];
-                foreach (var e in survivors)
+                using (var dst = NetworkTarget.Run(_path, () => new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20)))
                 {
-                    _fs.Position = e.Offset;
-                    long remaining = e.Size;
-                    while (remaining > 0)
+                    dst.Write(new byte[HeaderSize], 0, HeaderSize);
+                    long writeOff = HeaderSize;
+                    var buf = new byte[1 << 20];
+                    foreach (var e in survivors)
                     {
-                        int toRead = (int)Math.Min(remaining, buf.Length);
-                        int rd = _fs.Read(buf, 0, toRead);
-                        if (rd <= 0) break;
-                        dst.Write(buf, 0, rd);
-                        remaining -= rd;
+                        _fs.Position = e.Offset;
+                        long remaining = e.Size;
+                        while (remaining > 0)
+                        {
+                            int toRead = (int)Math.Min(remaining, buf.Length);
+                            int rd = _fs.Read(buf, 0, toRead);
+                            if (rd <= 0) throw new EndOfStreamException($"{_path} ends inside snapshot {e.SnapId}.");
+                            dst.Write(buf, 0, rd);
+                            remaining -= rd;
+                        }
+                        newIndex.Add(e with { Offset = writeOff });
+                        writeOff += e.Size;
                     }
-                    newIndex.Add(e with { Offset = writeOff });
-                    writeOff += e.Size;
-                }
-                long idxOffset = writeOff;
-                foreach (var ix in newIndex) dst.Write(ix.Serialize(), 0, IndexEntrySize);
+                    long idxOffset = writeOff;
+                    foreach (var ix in newIndex) dst.Write(ix.Serialize(), 0, IndexEntrySize);
 
-                var hdr = _header with { SnapCount = (uint)newIndex.Count, IndexOffset = idxOffset };
-                dst.Position = 0;
-                dst.Write(hdr.Serialize(), 0, HeaderSize);
-                dst.Flush(true);
+                    var hdr = _header with { SnapCount = (uint)newIndex.Count, IndexOffset = idxOffset };
+                    dst.Position = 0;
+                    dst.Write(hdr.Serialize(), 0, HeaderSize);
+                    dst.Flush(true);
+                }
+            }
+            catch
+            {
+                NetworkTarget.Run(_path, () => { try { File.Delete(tmpPath); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } return true; });
+                throw;
             }
 
             _fs.Dispose(); _fs = null;
-            File.Replace(tmpPath, _path, destinationBackupFileName: null, ignoreMetadataErrors: true);
+            NetworkTarget.Run(_path, () => { NetworkTarget.Replace(tmpPath, _path); return true; });
             ReopenAfterMutation();
             Log.Info("BKF", $"DeleteSnapshot {snapId}: compaction OK, snapshots={_index.Count}");
             return true;
@@ -572,8 +595,11 @@ internal sealed class BkfFile : IDisposable
             var e = _index.FirstOrDefault(x => x.SnapId == snapId);
             if (e.SnapId == Guid.Empty) throw new KeyNotFoundException($"Snapshot {snapId} nie istnieje.");
 
-            Directory.CreateDirectory(System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath(outPath))!);
-            using var dst = new FileStream(outPath, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20);
+            using var dst = NetworkTarget.Run(outPath, () =>
+            {
+                Directory.CreateDirectory(System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath(outPath))!);
+                return new FileStream(outPath, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20);
+            });
             dst.Write(new byte[HeaderSize], 0, HeaderSize);
             long regionStart = HeaderSize;
 
@@ -606,9 +632,7 @@ internal sealed class BkfFile : IDisposable
 
     public int ImportFromFile(string inPath)
     {
-        if (!File.Exists(inPath)) throw new FileNotFoundException(inPath);
-
-        using var src = new FileStream(inPath, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20);
+        using var src = NetworkTarget.Run(inPath, () => new FileStream(inPath, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20));
         var hbuf = new byte[HeaderSize];
         if (src.Read(hbuf, 0, HeaderSize) < HeaderSize) throw new InvalidDataException("Mini-BKF header truncated.");
         var srcHeader = Header.Deserialize(hbuf);
@@ -651,9 +675,9 @@ internal sealed class BkfFile : IDisposable
 
     private void ReopenAfterMutation()
     {
-        _fs = new FileStream(_path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read, 64 * 1024);
+        _fs = NetworkTarget.Run(_path, () => new FileStream(_path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read, 64 * 1024));
         var hbuf = new byte[HeaderSize];
-        _fs.Position = 0; _fs.Read(hbuf, 0, HeaderSize);
+        _fs.Position = 0; _fs.ReadExactly(hbuf, 0, HeaderSize);
         _header = Header.Deserialize(hbuf);
         _index.Clear();
         _index.AddRange(ReadIndex(_fs, _header));
@@ -685,5 +709,5 @@ public sealed class SnapshotView
     public CompressionMode Compression { get; set; } = CompressionMode.None;
     public List<FileEntry> Files { get; set; } = new();
     public byte[] BodyBytes { get; set; } = Array.Empty<byte>();
-    public int ChunksAreaOffset { get; set; }
+    public long ChunksAreaOffset { get; set; }
 }

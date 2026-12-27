@@ -66,7 +66,39 @@ public sealed class BackupConfig
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
         "Malward", "backup", "settings.json");
 
-    public string ResolvedBkfPath() => string.IsNullOrEmpty(BkfPath) ? DefaultBkfPath : BkfPath;
+    private string? _resolvedFrom, _resolvedPath;
+
+    public string ResolvedBkfPath()
+    {
+        if (string.IsNullOrWhiteSpace(BkfPath)) return DefaultBkfPath;
+        if (_resolvedPath == null || _resolvedFrom != BkfPath)
+        {
+            _resolvedPath = NetworkTarget.Resolve(BkfPath);
+            _resolvedFrom = BkfPath;
+        }
+        return _resolvedPath;
+    }
+
+    public bool ExcludesName(string fullPath)
+    {
+        var path = fullPath.Replace('\\', '/');
+        var name = path[(path.LastIndexOf('/') + 1)..];
+        foreach (var raw in ExcludeGlobs)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            var pattern = raw.Trim().Replace('\\', '/');
+            int deep = pattern.IndexOf("**", StringComparison.Ordinal);
+            if (deep >= 0)
+            {
+                var folder = pattern[..deep].Trim('/');
+                if (folder.Length > 0 && ("/" + path).Contains("/" + folder + "/", StringComparison.OrdinalIgnoreCase)) return true;
+                continue;
+            }
+            var subject = pattern.Contains('/') ? path : name;
+            if (System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(pattern, subject, ignoreCase: true)) return true;
+        }
+        return false;
+    }
 
     public CompressionMode ResolvedCompression()
         => CompressionMode switch

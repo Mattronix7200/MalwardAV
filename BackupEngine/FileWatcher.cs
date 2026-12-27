@@ -135,6 +135,13 @@ internal sealed class FileWatcher : IDisposable
         return ready;
     }
 
+    public void Requeue(IEnumerable<string> paths)
+    {
+        var due = DateTime.UtcNow.AddMinutes(5);
+        foreach (var path in paths)
+            if (_pending.Count < 50_000) _pending.TryAdd(path, due);
+    }
+
     public void MarkBackupDone(string path)
     {
         _lastBackup[path] = DateTime.UtcNow;
@@ -149,11 +156,7 @@ internal sealed class FileWatcher : IDisposable
 
     private bool IsExcluded(string fullPath)
     {
-        var p = fullPath.Replace('\\', '/');
-        foreach (var raw in _config.ExcludeGlobs)
-        {
-            if (GlobMatch(raw, p)) return true;
-        }
+        if (_config.ExcludesName(fullPath)) return true;
         try
         {
             var size = new FileInfo(fullPath).Length;
@@ -161,23 +164,6 @@ internal sealed class FileWatcher : IDisposable
         }
         catch { }
         return false;
-    }
-
-    private static bool GlobMatch(string pattern, string path)
-    {
-        pattern = pattern.Replace('\\', '/');
-
-        if (pattern.Contains("**"))
-        {
-            var prefix = pattern.Substring(0, pattern.IndexOf("**"));
-            return path.IndexOf(prefix, StringComparison.OrdinalIgnoreCase) >= 0;
-        }
-
-        var rx = "^" + System.Text.RegularExpressions.Regex.Escape(pattern)
-                              .Replace("\\*", "[^/]*")
-                              .Replace("\\?", "[^/]") + "$";
-        return System.Text.RegularExpressions.Regex.IsMatch(path,
-            rx, System.Text.RegularExpressions.RegexOptions.IgnoreCase);
     }
 
     public void Dispose()

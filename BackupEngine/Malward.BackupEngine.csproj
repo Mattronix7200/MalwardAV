@@ -31,6 +31,7 @@
     <!-- ZstdSharp WYCOFANY: zżerał 4 GB RAM (windowSize). Zastąpiony
          System.IO.Compression.DeflateStream (built-in .NET, streaming, ~256 KB peak). -->
     <!-- DPAPI wrapper (LocalMachine scope dla master key) -->
+    <PackageReference Include="System.Management" Version="8.0.0" />
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
   </ItemGroup>
 </Project>

@@ -21,6 +21,15 @@ public static class Program
                 case "watch":     return WatchMode();
                 case "install":   EmitErr("install: model on-demand nie używa usługi — pomijam."); return 0;
 
+                case "drives":
+                    return EmitOk(new { drives = NetworkTarget.Drives().Select(d => new { letter = d.Letter, remote = d.Remote }) });
+
+                case "target":
+                {
+                    var check = NetworkTarget.Probe(args.Length > 1 ? args[1] : BackupConfig.DefaultBkfPath);
+                    return EmitOk(new { path = check.Path, network = check.Network, usable = check.Ok, reason = check.Reason, detail = check.Detail, free = check.Free });
+                }
+
                 case "boot-backup":  return EmitOk(BootSectorGuard.Backup());
                 case "boot-status":  return EmitOk(BootSectorGuard.Status());
                 case "boot-restore":
@@ -104,7 +113,9 @@ public static class Program
         }
         catch (Exception ex)
         {
-            EmitErr($"{ex.GetType().Name}: {ex.Message}");
+            Log.Error("Command", $"{cmd}: {ex.GetType().Name}: {ex.Message}");
+            string reason = ex is IOException or UnauthorizedAccessException ? NetworkTarget.ReasonOf(ex, true) : "other";
+            Console.Out.WriteLine(JsonSerializer.Serialize(new { ok = false, error = $"{ex.GetType().Name}: {ex.Message}", reason }, JsonOpts));
             return 1;
         }
     }
@@ -215,8 +226,8 @@ public static class Program
             Log.Info("Watch", "on_file_change=false — watch mode inactive, exit.");
             return 0;
         }
-        using var mutex = TryAcquireSingleton(out bool acquired);
-        if (!acquired) { Log.Warn("Watch", "Another watch instance is already running — exit."); return 0; }
+        using var lease = WatchLease.TryTake();
+        if (lease == null) { Log.Warn("Watch", "Another watch instance is already running — exit."); return 0; }
 
         Log.Info("Watch", "FSWatch start (file-change snapshots)…");
         var watcher = new FileWatcher(config);
@@ -226,9 +237,10 @@ public static class Program
 
         while (!stop.IsSet)
         {
+            List<string> ready = new();
             try
             {
-                var ready = watcher.DrainReady();
+                ready = watcher.DrainReady();
                 if (ready.Count > 0)
                 {
                     Guid id;
@@ -245,7 +257,11 @@ public static class Program
                     TrimWorkingSet();
                 }
             }
-            catch (Exception ex) { Log.Warn("Watch", ex.Message); }
+            catch (Exception ex)
+            {
+                watcher.Requeue(ready);
+                Log.Warn("Watch", $"{ex.Message} - {ready.Count} file(s) will be tried again in 5 minutes");
+            }
             stop.Wait(TimeSpan.FromSeconds(10));
         }
         watcher.Dispose();
@@ -268,16 +284,6 @@ public static class Program
         catch { }
     }
 
-    private static Mutex? TryAcquireSingleton(out bool acquired)
-    {
-        try
-        {
-            var m = new Mutex(true, "Global\\MalwardBackupEngine-Watch", out acquired);
-            return m;
-        }
-        catch (UnauthorizedAccessException) { acquired = false; return null; }
-    }
-
     private static int UninstallLegacyService()
     {
         var psi = new System.Diagnostics.ProcessStartInfo("sc.exe", "delete MalwardBackupEngine")
@@ -286,6 +292,29 @@ public static class Program
         EmitOk(new { ok = true });
         return 0;
     }
+
+    private static void MoveIndex(string path, long offset)
+    {
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.ReadWrite);
+        if (!DeviceIoControl(fs.SafeFileHandle, SetSparse, IntPtr.Zero, 0, IntPtr.Zero, 0, out _, IntPtr.Zero))
+            throw new IOException("sparse file refused");
+        var head = new byte[BkfFormat.HeaderSize];
+        fs.ReadExactly(head);
+        var header = BkfFormat.Header.Deserialize(head);
+        var index = new byte[(int)header.SnapCount * BkfFormat.IndexEntrySize];
+        fs.Position = header.IndexOffset;
+        fs.ReadExactly(index);
+        fs.Position = offset;
+        fs.Write(index);
+        fs.Position = 0;
+        fs.Write((header with { IndexOffset = offset }).Serialize());
+    }
+
+    private const uint SetSparse = 0x900C4;
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool DeviceIoControl(Microsoft.Win32.SafeHandles.SafeFileHandle file, uint code, IntPtr input, int inputSize,
+                                               IntPtr output, int outputSize, out int returned, IntPtr overlapped);
 
     private static int SelfTest()
     {
@@ -337,6 +366,41 @@ public static class Program
                 var snap = bkf.ReadSnapshot(s1);
                 var c = bkf.ReadFileContent(snap, snap.Files[0]);
                 Check("restore zaimportowanego == oryginał", c.SequenceEqual(File.ReadAllBytes(f1)));
+            }
+
+            bool Same(BkfFile bkf, Guid id, string path)
+            {
+                var snap = bkf.ReadSnapshot(id);
+                return bkf.ReadFileContent(snap, snap.Files[0]).SequenceEqual(File.ReadAllBytes(path));
+            }
+
+            var rules = new BackupConfig { ExcludeGlobs = ["*.tmp", ".git/**"] };
+            Check("wykluczenia trafiają tylko w to, co trzeba",
+                  rules.ExcludesName(@"C:\praca\szkic.TMP") && rules.ExcludesName(@"C:\praca\.git\config")
+                  && !rules.ExcludesName(@"C:\praca\tmp\umowa.docx") && !rules.ExcludesName(@"C:\praca\gitara.txt"));
+
+            var tailPath = bkfPath + "T";
+            Guid kept;
+            using (var bkf = new BkfFile(tailPath, crypto)) { bkf.Open(); kept = bkf.AppendSnapshotStreaming([f1], BkfFormat.Trigger.Manual); }
+            long cleanSize = new FileInfo(tailPath).Length;
+            using (var fs = new FileStream(tailPath, FileMode.Append)) fs.Write(new byte[70000]);
+            using (var bkf = new BkfFile(tailPath, crypto))
+            {
+                bkf.Open();
+                Check("resztki po przerwanej kopii usunięte", bkf.FileSize == cleanSize && Same(bkf, kept, f1));
+                using var stop = new CancellationTokenSource();
+                var none = bkf.AppendSnapshotStreaming([f2, f3], BkfFormat.Trigger.Manual, onProgress: _ => stop.Cancel(), ct: stop.Token);
+                var next = bkf.AppendSnapshotStreaming([f2], BkfFormat.Trigger.Manual);
+                Check("przerwana kopia niczego nie psuje", none == Guid.Empty && bkf.SnapshotCount == 2 && Same(bkf, kept, f1) && Same(bkf, next, f2));
+            }
+
+            MoveIndex(tailPath, 5L << 30);
+            using (var bkf = new BkfFile(tailPath, crypto))
+            {
+                bkf.Open();
+                var far = bkf.AppendSnapshotStreaming([f3], BkfFormat.Trigger.Manual);
+                Check("odczyt i zapis za granicą 4 GB", bkf.SnapshotCount == 3 && bkf.Index[2].Offset > 4L << 30
+                      && Same(bkf, kept, f1) && Same(bkf, far, f3));
             }
         }
         catch (Exception ex) { Console.Error.WriteLine($"EXC: {ex}"); failed++; }

@@ -1,5 +1,3 @@
-using System.Text.RegularExpressions;
-
 namespace Malward.BackupEngine;
 
 public sealed class BackupRunner : IDisposable
@@ -18,13 +16,18 @@ public sealed class BackupRunner : IDisposable
     {
         if (_bkf == null)
         {
-            _bkf = new BkfFile(_config.ResolvedBkfPath(), _crypto);
-            _bkf.Open(readOnly);
+            var bkf = new BkfFile(_config.ResolvedBkfPath(), _crypto);
+            bkf.Open(readOnly);
+            _bkf = bkf;
         }
         return _bkf;
     }
 
-    private bool BkfExists() => File.Exists(_config.ResolvedBkfPath());
+    private bool BkfExists()
+    {
+        var path = _config.ResolvedBkfPath();
+        return NetworkTarget.Run(path, () => File.Exists(path));
+    }
 
     public Guid DoBackup(BkfFormat.Trigger trigger)
         => DoBackup(trigger, null, CancellationToken.None);
@@ -33,7 +36,7 @@ public sealed class BackupRunner : IDisposable
                          CancellationToken ct)
     {
         var bkf = Bkf();
-        if (!EnsureDiskRoom(bkf)) return Guid.Empty;
+        EnsureDiskRoom(bkf);
         long maxBytes = (long)_config.MaxFileSizeMb * 1024 * 1024;
 
         var plan = Survey(maxBytes);
@@ -135,7 +138,7 @@ public sealed class BackupRunner : IDisposable
     public Guid DoBackupPaths(IEnumerable<string> paths, BkfFormat.Trigger trigger)
     {
         var bkf = Bkf();
-        if (!EnsureDiskRoom(bkf)) return Guid.Empty;
+        EnsureDiskRoom(bkf);
         long maxBytes = (long)_config.MaxFileSizeMb * 1024 * 1024;
         var id = bkf.AppendSnapshotStreaming(
             paths, trigger,
@@ -144,16 +147,6 @@ public sealed class BackupRunner : IDisposable
             compression: _config.ResolvedCompression());
         EnforceBackupSizeLimit(bkf);
         return id;
-    }
-
-    private static long FreeSpace(string path)
-    {
-        try
-        {
-            var root = Path.GetPathRoot(Path.GetFullPath(path));
-            return string.IsNullOrEmpty(root) ? -1 : new DriveInfo(root).AvailableFreeSpace;
-        }
-        catch { return -1; }
     }
 
     private static Guid OldestSnap(BkfFile bkf)
@@ -168,7 +161,7 @@ public sealed class BackupRunner : IDisposable
     {
         int pct = _config.BackupSizeLimitPercent;
         if (pct <= 0) return;
-        long free = FreeSpace(bkf.Path);
+        long free = NetworkTarget.FreeSpace(bkf.Path);
         if (free < 0) return;
 
         long cap = (long)((free + bkf.FileSize) * (pct / 100.0));
@@ -184,26 +177,41 @@ public sealed class BackupRunner : IDisposable
         }
     }
 
-    private bool EnsureDiskRoom(BkfFile bkf)
+    private static void EnsureDiskRoom(BkfFile bkf)
     {
         const long FLOOR = 256L * 1024 * 1024;
-        long free = FreeSpace(bkf.Path);
-        if (free < 0 || free >= FLOOR) return true;
+        long free = NetworkTarget.FreeSpace(bkf.Path);
+        if (free < 0 || free >= FLOOR) return;
         int guard = 0;
-        while (free < FLOOR && bkf.SnapshotCount > 0 && guard++ < 100000)
+        while (free < FLOOR && bkf.SnapshotCount > 1 && guard++ < 100000)
         {
             var oldest = OldestSnap(bkf);
             if (oldest == Guid.Empty || !bkf.DeleteSnapshot(oldest)) break;
-            free = FreeSpace(bkf.Path);
+            free = NetworkTarget.FreeSpace(bkf.Path);
             Log.Warn("Runner", $"low disk space — removed oldest restore point {oldest}, free={free}B");
         }
-        if (free < FLOOR) { Log.Warn("Runner", $"backup skipped — not enough disk space ({free}B < {FLOOR}B)"); return false; }
-        return true;
+        if (free >= FLOOR) return;
+        Log.Warn("Runner", $"backup skipped — not enough disk space ({free}B < {FLOOR}B)");
+        throw new IOException($"Not enough disk space for the backup ({free} B free).", unchecked((int)0x80070070));
+    }
+
+    private string TargetProblem()
+    {
+        var path = _config.ResolvedBkfPath();
+        if (!NetworkTarget.IsNetwork(path)) return "";
+        try
+        {
+            var root = Path.GetPathRoot(path)!;
+            NetworkTarget.Run(path, () => new DirectoryInfo(root).GetFileSystemInfos("*.bkf").Length);
+            return "";
+        }
+        catch (Exception ex) { return NetworkTarget.ReasonOf(ex, true); }
     }
 
     public object StatusObject()
     {
-        if (!BkfExists())
+        string problem = TargetProblem();
+        if (problem.Length > 0 || !BkfExists())
         {
             return new
             {
@@ -216,8 +224,7 @@ public sealed class BackupRunner : IDisposable
                 compression_mode = _config.CompressionMode,
                 watch_folders = _config.WatchFolders,
                 on_file_change = _config.OnFileChange,
-                degraded = false,
-                last_error = (string?)null,
+                target_problem = problem,
             };
         }
         var bkf = Bkf(readOnly: true);
@@ -232,8 +239,7 @@ public sealed class BackupRunner : IDisposable
             compression_mode = _config.CompressionMode,
             watch_folders = _config.WatchFolders,
             on_file_change = _config.OnFileChange,
-            degraded = false,
-            last_error = (string?)null,
+            target_problem = problem,
         };
     }
 
@@ -276,9 +282,7 @@ public sealed class BackupRunner : IDisposable
                 var dest = string.IsNullOrEmpty(target)
                     ? f.Path
                     : Path.Combine(target!, Path.GetFileName(f.Path));
-                Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
-                File.WriteAllBytes(dest, content);
-                try { File.SetLastWriteTimeUtc(dest, DateTimeOffset.FromUnixTimeMilliseconds(f.MtimeMs).UtcDateTime); } catch { }
+                UserFile.Write(dest, content, DateTimeOffset.FromUnixTimeMilliseconds(f.MtimeMs).UtcDateTime);
                 restored++;
             }
             catch (Exception ex) { Log.Warn("Restore", $"{f.Path}: {ex.Message}"); failed++; }
@@ -293,7 +297,12 @@ public sealed class BackupRunner : IDisposable
     public int Import(string inPath) => Bkf().ImportFromFile(inPath);
 
     public RollbackReport Rollback(IReadOnlyCollection<string> paths, DateTimeOffset since)
-        => new RollbackPlanner(Bkf(readOnly: true)).Execute(paths, since);
+    {
+        BkfFile? backup = null;
+        try { backup = Bkf(readOnly: true); }
+        catch (Exception ex) { Log.Warn("Rollback", $"No usable backup, only the system copies will be tried: {ex.Message}"); }
+        return new RollbackPlanner(backup).Execute(paths, since);
+    }
 
     private IEnumerable<string> EnumerateWatchPaths()
     {
@@ -324,25 +333,7 @@ public sealed class BackupRunner : IDisposable
         }
     }
 
-    private bool IsExcluded(string fullPath)
-    {
-        var p = fullPath.Replace('\\', '/');
-        foreach (var raw in _config.ExcludeGlobs)
-        {
-            var pattern = raw.Replace('\\', '/');
-            if (pattern.Contains("**"))
-            {
-                var prefix = pattern[..pattern.IndexOf("**", StringComparison.Ordinal)];
-                if (p.IndexOf(prefix, StringComparison.OrdinalIgnoreCase) >= 0) return true;
-            }
-            else
-            {
-                var rx = "^" + Regex.Escape(pattern).Replace("\\*", "[^/]*").Replace("\\?", "[^/]") + "$";
-                if (Regex.IsMatch(p, rx, RegexOptions.IgnoreCase)) return true;
-            }
-        }
-        return false;
-    }
+    private bool IsExcluded(string fullPath) => _config.ExcludesName(fullPath);
 
     public void Dispose()
     {

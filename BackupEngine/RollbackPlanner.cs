@@ -2,10 +2,10 @@ namespace Malward.BackupEngine;
 
 internal sealed class RollbackPlanner
 {
-    private readonly BkfFile _bkf;
+    private readonly BkfFile? _bkf;
     private readonly VolumeShadowCopy _vss;
 
-    public RollbackPlanner(BkfFile bkf)
+    public RollbackPlanner(BkfFile? bkf)
     {
         _bkf = bkf;
         _vss = new VolumeShadowCopy();
@@ -18,7 +18,7 @@ internal sealed class RollbackPlanner
         var cutoffMs = since.ToUnixTimeMilliseconds();
         var report = new RollbackReport();
 
-        var preCutoffSnapshots = _bkf.Index
+        var preCutoffSnapshots = (_bkf?.Index ?? [])
             .Where(e => e.Timestamp <= cutoffMs)
             .OrderByDescending(e => e.Timestamp)
             .ToList();
@@ -28,19 +28,16 @@ internal sealed class RollbackPlanner
         {
             if (remaining.Count == 0) break;
             SnapshotView snap;
-            try { snap = _bkf.ReadSnapshot(entry.SnapId); }
+            try { snap = _bkf!.ReadSnapshot(entry.SnapId); }
             catch (Exception ex) { Log.Warn("Rollback", $"Snapshot {entry.SnapId} skip: {ex.Message}"); continue; }
 
             foreach (var f in snap.Files)
             {
-                if (!remaining.Contains(f.Path)) continue;
+                if (f.MtimeMs > cutoffMs || !remaining.Contains(f.Path)) continue;
                 try
                 {
-                    var content = _bkf.ReadFileContent(snap, f);
-                    Directory.CreateDirectory(Path.GetDirectoryName(f.Path)!);
-                    File.WriteAllBytes(f.Path, content);
-                    File.SetLastWriteTimeUtc(f.Path,
-                        DateTimeOffset.FromUnixTimeMilliseconds(f.MtimeMs).UtcDateTime);
+                    var content = _bkf!.ReadFileContent(snap, f);
+                    UserFile.Write(f.Path, content, DateTimeOffset.FromUnixTimeMilliseconds(f.MtimeMs).UtcDateTime);
                     report.FromBkf++;
                     report.Restored++;
                     remaining.Remove(f.Path);
