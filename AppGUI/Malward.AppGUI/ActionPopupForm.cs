@@ -1,123 +1,57 @@
 using System.Drawing;
-using System.IO;
 using System.Windows.Forms;
 
 namespace Malward.AppGUI;
 
-public sealed class ActionPopupForm : Form
+public sealed class ActionPopupForm : PopupCard
 {
-    private const int W = 420;
-    protected override bool ShowWithoutActivation => true;
+    private static readonly Color Accent = Color.FromArgb(0x1E, 0x7A, 0xCC);
 
-    private readonly Color _border;
+    private readonly string _title;
 
-    public ActionPopupForm(bool dark, string title, string message,
-        string primaryText, Action primary,
-        string? secondaryText = null, Action? secondary = null,
-        int autoDismissSec = 0, byte[]? iconPng = null)
+    protected override string Summary => _title;
+
+    public ActionPopupForm(bool dark, string title, string message, string primaryText, Action primary,
+        string? secondaryText = null, Action? secondary = null, int autoDismissSec = 0,
+        byte[]? iconPng = null, byte[]? logoPng = null) : base(dark, logoPng)
     {
-        Color bg     = dark ? Color.FromArgb(0x16, 0x1B, 0x22) : Color.White;
-        Color fg     = dark ? Color.FromArgb(0xE9, 0xEC, 0xF0) : Color.FromArgb(0x0E, 0x11, 0x16);
-        Color sub    = dark ? Color.FromArgb(0x9C, 0xA3, 0xAF) : Color.FromArgb(0x6A, 0x72, 0x80);
-        _border      = dark ? Color.FromArgb(0x2B, 0x33, 0x3E) : Color.FromArgb(0xC9, 0xCF, 0xD6);
-        Color accent = Color.FromArgb(0x1E, 0x7A, 0xCC);
+        _title = title;
+        var content = Content();
 
-        FormBorderStyle = FormBorderStyle.None;
-        ShowInTaskbar   = false;
-        TopMost         = true;
-        StartPosition   = FormStartPosition.Manual;
-        BackColor       = bg;
-        Width           = W;
-
-        const int pad = 18;
-        int cw = W - pad * 2;
-
-        Image? iconImg = iconPng != null ? TryImage(iconPng) : null;
-        int titleX = iconImg != null ? pad + 54 : pad;
-        int msgY   = iconImg != null ? 66 : 46;
-        if (iconImg != null)
-            Controls.Add(new PictureBox { Image = iconImg, SizeMode = PictureBoxSizeMode.Zoom,
-                Location = new Point(pad, 14), Size = new Size(44, 44), BackColor = Color.Transparent });
-
-        var lblTitle = new Label
+        int left = Pad;
+        if (ReadImage(iconPng) is { } icon)
         {
-            Text = title, ForeColor = fg, AutoSize = false,
-            Font = new Font("Segoe UI", 11f, FontStyle.Bold),
-            Location = new Point(titleX, 18), Size = new Size(W - pad - titleX, 24),
-        };
-
-        int msgH;
-        using (var f = new Font("Segoe UI", 9.5f))
-            msgH = Math.Max(20, TextRenderer.MeasureText(message, f,
-                new Size(cw, 400), TextFormatFlags.WordBreak).Height);
-
-        var lblMsg = new Label
-        {
-            Text = message, ForeColor = sub, AutoSize = false,
-            Font = new Font("Segoe UI", 9.5f),
-            Location = new Point(pad, msgY), Size = new Size(cw, msgH),
-        };
-
-        int by = msgY + msgH + 14;
-
-        Button MakeBtn(string text, bool primaryStyle, Action onClick)
-        {
-            var b = new Button
+            content.Controls.Add(new PictureBox
             {
-                Text = text, FlatStyle = FlatStyle.Flat, Size = new Size(128, 34),
-                Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
-                ForeColor = primaryStyle ? Color.White : fg,
-                BackColor = primaryStyle ? accent : bg, Cursor = Cursors.Hand,
-            };
-            b.FlatAppearance.BorderColor = primaryStyle ? accent : _border;
-            b.Click += (_, __) => { try { onClick(); } catch { } try { Close(); } catch { } };
-            return b;
+                Image = icon, SizeMode = PictureBoxSizeMode.Zoom, Bounds = new Rectangle(Pad, 16, 40, 40),
+                BackColor = Accent, Padding = new Padding(7),
+            });
+            left += 54;
         }
 
-        Controls.Add(lblTitle);
-        Controls.Add(lblMsg);
+        int width = CardWidth - Pad - left;
+        int titleHeight = Measure(title, 11f, FontStyle.Bold, width);
+        content.Controls.Add(TextLine(title, new Rectangle(left, 14, width, titleHeight), Theme.Text, 11f, FontStyle.Bold));
+        int y = 14 + titleHeight + 6;
 
-        var btnPrimary = MakeBtn(primaryText, true, primary);
-        btnPrimary.Location = new Point(W - pad - btnPrimary.Width, by);
-        Controls.Add(btnPrimary);
+        int messageHeight = Measure(message, 9f, FontStyle.Regular, width);
+        content.Controls.Add(TextLine(message, new Rectangle(left, y, width, messageHeight), Theme.Muted, 9f));
+        y = Math.Max(y + messageHeight, 60) + 16;
 
+        int half = (InnerWidth - 8) / 2;
         if (secondaryText != null && secondary != null)
-        {
-            var btnSecondary = MakeBtn(secondaryText, false, secondary);
-            btnSecondary.Location = new Point(pad, by);
-            Controls.Add(btnSecondary);
-        }
+            content.Controls.Add(ActionButton(secondaryText, new Rectangle(Pad, y, half, 34), secondary));
+        content.Controls.Add(ActionButton(primaryText, new Rectangle(Pad + half + 8, y, half, 34), primary, Accent));
 
-        Height = by + 34 + 16;
-
-        var wa = Screen.PrimaryScreen!.WorkingArea;
-        Location = new Point(wa.Right - Width - 12, wa.Bottom - Height - 12);
-        PopupStackManager.Register(this);
-
-        if (autoDismissSec > 0)
-        {
-            var t = new System.Windows.Forms.Timer { Interval = autoDismissSec * 1000 };
-            t.Tick += (_, __) => { t.Stop(); try { Close(); } catch { } };
-            t.Start();
-        }
+        Compose(content, y + 34 + 16);
+        if (autoDismissSec > 0) DismissAfter(autoDismissSec * 1000);
     }
 
-    private static Image? TryImage(byte[] bytes)
+    private static int Measure(string text, float size, FontStyle style, int width)
     {
-        try { using var ms = new MemoryStream(bytes); return Image.FromStream(ms); }
-        catch { return null; }
-    }
-
-    protected override void OnFormClosed(FormClosedEventArgs e)
-    {
-        PopupStackManager.Unregister(this);
-        base.OnFormClosed(e);
-    }
-
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        base.OnPaint(e);
-        using var p = new Pen(_border);
-        e.Graphics.DrawRectangle(p, 0, 0, Width - 1, Height - 1);
+        using var font = new Font("Segoe UI", size, style);
+        using var g = Graphics.FromHwnd(IntPtr.Zero);
+        int height = TextRenderer.MeasureText(text, font, new Size(width - 6, 0), TextFormatFlags.WordBreak).Height;
+        return (int)Math.Ceiling(height * 96f / g.DpiX) + 4;
     }
 }

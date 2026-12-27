@@ -20,6 +20,7 @@ public sealed class HipsAlertWatcher : IDisposable
     private readonly Func<bool> _enabled;
     private readonly System.Threading.Timer _timer;
     private readonly Dictionary<string, DateTime> _seen = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, DateTime> _muted = new(StringComparer.OrdinalIgnoreCase);
     private long _offset;
     private int _busy;
     private bool _disposed;
@@ -109,10 +110,12 @@ public sealed class HipsAlertWatcher : IDisposable
 
     private bool Fresh(Alert a)
     {
-        var key = a.Rule + "|" + a.Where;
+        var baseKey = a.Rule + "|" + a.Where;
+        var key = a.Kind.Length == 0 ? baseKey + "|" + a.Detail : baseKey;
         var now = DateTime.UtcNow;
         lock (_seen)
         {
+            if (_muted.TryGetValue(baseKey, out var muted) && now - muted < DedupWindow) return false;
             if (_seen.TryGetValue(key, out var last) && now - last < DedupWindow) return false;
             _seen[key] = now;
             if (_seen.Count > 400)
@@ -126,7 +129,7 @@ public sealed class HipsAlertWatcher : IDisposable
 
     public void Mute(string rule, string where)
     {
-        lock (_seen) { _seen[rule + "|" + where] = DateTime.UtcNow; }
+        lock (_seen) { _muted[rule + "|" + where] = DateTime.UtcNow; }
     }
 
     private static bool Safe(Func<bool> f)

@@ -27,7 +27,7 @@ public static class Launcher
             }
         }
 
-        Startup.EnsureProgramDataWritable();
+        Startup.EnsureProgramDataLocked();
 
         try
         {

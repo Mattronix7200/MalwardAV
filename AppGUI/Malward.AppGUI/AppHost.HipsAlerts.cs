@@ -38,17 +38,16 @@ public partial class AppHost
         return true;
     }
 
-    private const bool _decideKinds = false;
-
     private bool ReportHipsToCentre(HipsAlertWatcher.Alert a, bool canFix)
     {
         try
         {
-            string detekcja = string.IsNullOrWhiteSpace(a.RuleName) ? "HIPS.SystemChange" : a.RuleName;
+            var wording = AlertWording.ForRule(a.Rule, a.RuleName);
+            string detekcja = wording.Title;
 
             if (a.Blocked)
             {
-                EventCentre.Report("hips", Loc.T("Zablokowano zmianę w systemie"),
+                EventCentre.Report("hips", wording.AboutProgram ? Loc.T("Zatrzymano podejrzany program") : Loc.T("Zablokowano zmianę w systemie"),
                                    detekcja, a.Process, a.Where, a.Detail);
                 return WebMode;
             }
@@ -57,13 +56,13 @@ public partial class AppHost
             var odpowiedzi = new Dictionary<string, Action>();
             if (canFix)
             {
-                akcje.Add(new EventCentre.Choice("fix", "Napraw (cofnij zmianę)", Primary: true));
+                akcje.Add(new EventCentre.Choice("fix", wording.AboutProgram ? "Zablokuj program" : "Cofnij zmianę", Primary: true));
                 odpowiedzi["fix"] = () => ApplyHipsFix(a);
             }
             akcje.Add(new EventCentre.Choice("allow", "Zezwól i dodaj wyjątek"));
             odpowiedzi["allow"] = () => AllowHips(a);
 
-            var wpis = EventCentre.Ask("hips", Loc.T("Wykryto zmianę w systemie"),
+            var wpis = EventCentre.Ask("hips", wording.AboutProgram ? Loc.T("Wykryto podejrzany program") : Loc.T("Wykryto zmianę w systemie"),
                                        detekcja, a.Process, a.Where, a.Detail, akcje, odpowiedzi);
             return ReportByBalloon(wpis);
         }
@@ -71,13 +70,27 @@ public partial class AppHost
         return false;
     }
 
+    private void ShowBrowserRestart(bool shieldOn, List<RunningBrowsers.Browser> browsers)
+    {
+        try
+        {
+            if (WebMode)
+            {
+                _tray?.NotifyBalloon(Loc.T("Uruchom przeglądarkę ponownie"),
+                    Loc.F("Zamknij wszystkie okna i otwórz ponownie: {0}.", string.Join(", ", browsers.Select(b => b.Name))));
+                return;
+            }
+            BrowserRestartForm.ShowFor(ResolveDark(_guiSettings?.Read()?.Theme ?? "auto"),
+                AssetBytes("logo.png") ?? AssetBytes("ic-logo.png"), browsers, shieldOn);
+        }
+        catch (Exception ex) { CrashLog.Write("browser-restart", ex); }
+    }
+
     private void ShowHipsAlert(HipsAlertWatcher.Alert a)
     {
         try
         {
             bool dark = ResolveDark(_guiSettings?.Read()?.Theme ?? "auto");
-            var icon  = AssetBytes(a.Blocked ? "shield.png" : "question.png")
-                        ?? AssetBytes("warning.png");
             var logo  = AssetBytes("logo.png") ?? AssetBytes("ic-logo.png");
 
             bool canFix = !a.Blocked && a.Fix != null;
@@ -87,53 +100,10 @@ public partial class AppHost
             Action? onFix = canFix ? () => ApplyHipsFix(a) : null;
             Action? onAllow = a.Blocked ? null : () => AllowHips(a);
 
-            if (a.Blocked && !_decideKinds)
-            {
-                var wpis = new RichInfoPopupForm.Entry(
-                    Title: "Zablokowano zmianę w systemie",
-                    Detection: string.IsNullOrWhiteSpace(a.RuleName) ? "HIPS.SystemChange" : a.RuleName,
-                    Path: string.IsNullOrWhiteSpace(a.Where) ? null : a.Where,
-                    File: string.IsNullOrWhiteSpace(a.Kind) ? null : a.Kind,
-                    Process: string.IsNullOrWhiteSpace(a.Process) ? null : a.Process,
-                    Items: string.IsNullOrWhiteSpace(a.Detail) ? null : new[] { a.Detail });
+            var info = new HipsAlertForm.Info(a.Rule, a.RuleName, a.Detail, a.Where, a.Process, a.Kind, a.Blocked);
+            if (HipsAlertForm.TryAppend(info, onFix, onAllow)) return;
 
-                RichInfoPopupForm.Group Grupa() => new()
-                {
-                    Kind = "hips",
-                    BannerText = Loc.T("Zablokowano szkodliwe działania oraz wycofano zmiany"),
-                    HeaderColor = System.Drawing.Color.FromArgb(0xC0, 0x2A, 0x2A),
-
-                    IconPng = AssetBytes("restoredfiles.png") ?? icon,
-                    LogoPng = logo,
-                    ButtonText = Loc.T("Wyświetl szczegóły zdarzenia"),
-                    OnButton = () => OpenHipsEvents(),
-                };
-
-                var zywe = RichInfoPopupForm.Live;
-                if (zywe != null && zywe.AppendLive("hips", wpis)) return;
-
-                RichInfoPopupForm Zbuduj()
-                {
-                    var g = Grupa();
-                    g.Entries.Clear();
-                    g.Entries.Add(wpis);
-                    return new RichInfoPopupForm(dark, g, autoDismissSec: 45);
-                }
-
-                if (ShieldPopupHub.Report("hips", "Zablokowano szkodliwe działania oraz wycofano zmiany",
-                                          () => Zbuduj()))
-                    return;
-
-                Zbuduj().Show();
-                return;
-            }
-
-            var pytanie = new HipsAlertForm.Info(a.RuleName, a.Detail, a.Where, a.Process, a.Kind, a.Blocked);
-
-            var kolejka = HipsAlertForm.Live;
-            if (kolejka != null && kolejka.Enqueue(pytanie, onFix, onAllow)) return;
-
-            new HipsAlertForm(dark, pytanie, icon, logo, null,
+            new HipsAlertForm(dark, info, logo,
                 onFix, onAllow, () => OpenHipsEvents()).Show();
         }
         catch (Exception ex)
@@ -164,6 +134,12 @@ public partial class AppHost
             if (string.IsNullOrWhiteSpace(a.Where) || string.IsNullOrWhiteSpace(a.Rule))
             {
                 PostToJs("toast", new { level = "warn", msg = Loc.T("Nie ma czego dodać do wyjątków — zdarzenie nie wskazuje obiektu.") });
+                return;
+            }
+
+            if (a.Kind.Length == 0 && IsSystemTool(a.Where))
+            {
+                PostToJs("toast", new { level = "ok", msg = Loc.T("Zezwolono jednorazowo — narzędzi systemowych nie dodaje się do wyjątków.") });
                 return;
             }
 
@@ -209,7 +185,8 @@ public partial class AppHost
             try { File.Delete(resultPath); } catch { }
             File.WriteAllText(Path.Combine(dir, "hips-undo-request.json"), payload.ToJsonString());
 
-            for (int i = 0; i < 40 && !File.Exists(resultPath); i++)
+            int attempts = payload["kind"]?.GetValue<string>() == "behavior" ? 240 : 40;
+            for (int i = 0; i < attempts && !File.Exists(resultPath); i++)
                 await Task.Delay(250);
 
             if (!File.Exists(resultPath))
@@ -220,6 +197,15 @@ public partial class AppHost
                     node?["message"]?.GetValue<string>() ?? "");
         }
         catch (Exception ex) { return (false, ex.Message); }
+    }
+
+    private static bool IsSystemTool(string image)
+    {
+        if (string.IsNullOrWhiteSpace(image)) return true;
+        if (!Path.IsPathRooted(image)) return true;
+        var windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        return !string.IsNullOrEmpty(windows)
+            && image.StartsWith(windows.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase);
     }
 
     private void OpenHipsEvents()

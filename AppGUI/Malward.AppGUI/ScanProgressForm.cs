@@ -9,7 +9,7 @@ using Malward.AppGUI.Services;
 
 namespace Malward.AppGUI;
 
-public sealed class ScanProgressForm : Form
+public sealed class ScanProgressForm : PopupCard
 {
     public enum Mode
     {
@@ -24,55 +24,36 @@ public sealed class ScanProgressForm : Form
 
     public Action? OnOpenMainWindow;
 
-    private readonly bool _dark;
     private Mode _mode = Mode.Running;
 
     private string _headline = "Skanowanie w toku";
     private int _pct = -1;
     private bool _showPct = true;
 
-    private readonly Color _bg, _fg, _sub, _surface, _border;
     private static readonly Color Green  = Color.FromArgb(0x2F, 0xAF, 0x5A);
     private static readonly Color Red    = Color.FromArgb(0xC4, 0x2B, 0x2B);
     private static readonly Color Accent = Color.FromArgb(0x2E, 0x97, 0xF0);
 
-    private const int M = 16;
-    private const int W = 380;
-    private const int TitleH = 32;
-    private const int HeadH  = 96;
+    private const int HeadHeight = 96;
 
-    private Bitmap? _logo;
     private Bitmap? _icoScan;
     private Bitmap? _icoUpdate;
     private BufferedPanel _headPanel = null!;
     private Label _lblFile = null!, _lblCount = null!;
     private Button _btnOpen = null!;
-    private System.Windows.Forms.Timer? _autoDismiss;
+
+    public override PopupPriority Priority => PopupPriority.Progress;
+
+    protected override string Summary => _showPct && _pct >= 0 ? $"{_headline} — {_pct} %" : _headline;
 
     public ScanProgressForm(bool dark, AssetPack? assets = null)
+        : base(dark, assets != null && assets.TryGet("assets/logo.png", out var logo) ? logo : null)
     {
-        _dark = dark;
-        if (dark)
-        {
-            _bg = Color.FromArgb(0x16, 0x1B, 0x22); _fg = Color.FromArgb(0xE9, 0xEC, 0xF0);
-            _sub = Color.FromArgb(0x9C, 0xA3, 0xAF); _surface = Color.FromArgb(0x1C, 0x23, 0x2C);
-            _border = Color.FromArgb(0x2B, 0x33, 0x3E);
-        }
-        else
-        {
-            _bg = Color.White; _fg = Color.FromArgb(0x0E, 0x11, 0x16);
-            _sub = Color.FromArgb(0x6A, 0x72, 0x80); _surface = Color.White;
-            _border = Color.FromArgb(0xD7, 0xDC, 0xE2);
-        }
-
-        _logo      = LoadAsset(assets, "assets/logo.png");
         _icoScan   = LoadAsset(assets, "assets/g9.png");
         _icoUpdate = LoadAsset(assets, "assets/g2.png");
         BuildUi();
         ApplyMode(Mode.Running, "Skanowanie w toku");
     }
-
-    protected override bool ShowWithoutActivation => true;
 
     private static Bitmap? LoadAsset(AssetPack? assets, string key)
     {
@@ -91,70 +72,17 @@ public sealed class ScanProgressForm : Form
 
     private void BuildUi()
     {
-        FormBorderStyle = FormBorderStyle.None;
-        ShowInTaskbar = false;
-        TopMost = true;
-        StartPosition = FormStartPosition.Manual;
-        Width = W;
-        BackColor = _bg;
-        Font = new Font("Segoe UI", 9f);
-        DoubleBuffered = true;
-
-        var titleBar = new BufferedPanel { Dock = DockStyle.Top, Height = TitleH, BackColor = _surface };
-        titleBar.Paint += (_, e) => PaintTitleBar(e.Graphics, titleBar.Height);
-        var btnX = new Button
-        {
-            Text = "✕", Dock = DockStyle.Right, Width = 36, FlatStyle = FlatStyle.Flat,
-            ForeColor = _sub, BackColor = _surface, TabStop = false, Font = new Font("Segoe UI", 9f),
-        };
-        btnX.FlatAppearance.BorderSize = 0;
-        btnX.FlatAppearance.MouseOverBackColor = _dark ? Color.FromArgb(0x2A, 0x31, 0x3B) : Color.FromArgb(0xEC, 0xEF, 0xF3);
-        btnX.Click += (_, _) => Close();
-        titleBar.Controls.Add(btnX);
-
-        _headPanel = new BufferedPanel { Dock = DockStyle.Top, Height = HeadH, BackColor = _bg };
+        _headPanel = new BufferedPanel { Height = HeadHeight, BackColor = Theme.Background };
         _headPanel.Paint += (_, e) => PaintHeader(e.Graphics, _headPanel.Width, _headPanel.Height);
 
-        var body = new Panel { Dock = DockStyle.Fill, BackColor = _bg };
+        var content = Content();
+        _lblCount = TextLine(Loc.F("Przeskanowano: {0}", 0), new Rectangle(Pad, 12, InnerWidth, 18), Theme.Muted);
+        _lblFile = TextLine("…", new Rectangle(Pad, 32, InnerWidth, 20), Theme.Text);
+        _lblFile.Font = new Font("Consolas", 9f);
+        _btnOpen = ActionButton(Loc.T("Otwórz okno Malward"), new Rectangle(Pad, 60, InnerWidth, 34), () => OnOpenMainWindow?.Invoke(), Accent);
+        content.Controls.AddRange(new Control[] { _lblCount, _lblFile, _btnOpen });
 
-        _lblCount = new Label
-        {
-            Text = Loc.F("Przeskanowano: {0}", 0), ForeColor = _sub, Font = new Font("Segoe UI", 8.5f),
-            AutoSize = false, Location = new Point(M, 12), Size = new Size(W - 2 * M, 18),
-        };
-        body.Controls.Add(_lblCount);
-
-        _lblFile = new Label
-        {
-            Text = "…", ForeColor = _fg, Font = new Font("Consolas", 9f),
-            AutoEllipsis = true, AutoSize = false,
-            Location = new Point(M, 32), Size = new Size(W - 2 * M, 20),
-        };
-        body.Controls.Add(_lblFile);
-
-        _btnOpen = new Button
-        {
-            Text = Loc.T("Otwórz okno Malward"), FlatStyle = FlatStyle.Flat,
-            BackColor = Accent, ForeColor = Color.White,
-            Location = new Point(M, 60), Size = new Size(W - 2 * M, 30),
-            Font = new Font("Segoe UI", 9.5f), Cursor = Cursors.Hand,
-        };
-        _btnOpen.FlatAppearance.BorderSize = 0;
-        _btnOpen.FlatAppearance.MouseOverBackColor = Color.FromArgb(0x1E, 0x86, 0xDF);
-        _btnOpen.Click += (_, _) => { OnOpenMainWindow?.Invoke(); Close(); };
-        body.Controls.Add(_btnOpen);
-
-        int bodyH = 60 + 30 + 12;
-        Height = TitleH + HeadH + bodyH;
-
-        Controls.Add(body);
-        Controls.Add(_headPanel);
-        Controls.Add(titleBar);
-
-        Paint += (_, e) => ControlPaint.DrawBorder(e.Graphics, ClientRectangle, _border, ButtonBorderStyle.Solid);
-
-        var area = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1920, 1080);
-        Location = new Point(area.Right - Width - 18, area.Bottom - Height - 18);
+        Compose(content, 60 + 34 + 14, _headPanel);
     }
 
     public void UpdateProgress(int pct, int done, string? currentFile)
@@ -180,21 +108,21 @@ public sealed class ScanProgressForm : Form
                 _lblCount.Text = Loc.T("Nie znaleziono zagrożeń. Twój komputer jest czysty.");
                 _lblFile.Visible = false;
                 _btnOpen.Text = Loc.T("Otwórz okno Malward");
-                StartAutoDismiss(8000);
+                DismissAfter(8000);
                 break;
             case Mode.FinishedThreats:
                 ApplyMode(mode, Loc.T("Wykryto zagrożenia!"));
                 _lblCount.Text = Loc.F("Znaleziono {0} podejrzanych elementów. Otwórz Malward.", threats);
                 _lblFile.Visible = false;
                 _btnOpen.Text = Loc.T("Pokaż wyniki");
-                StartAutoDismiss(15000);
+                DismissAfter(15000);
                 break;
             case Mode.RemovableRunning:
                 ApplyMode(mode, Loc.T("Skanowanie nośnika"));
                 _lblCount.Text = Loc.T("Sprawdzanie plików…");
                 _lblFile.Visible = true; _lblFile.Text = subject ?? "—";
                 _btnOpen.Text = Loc.T("Otwórz okno Malward");
-                _autoDismiss?.Stop();
+                DismissAfter(0);
                 break;
             case Mode.RemovableFinished:
                 if (threats > 0)
@@ -202,13 +130,13 @@ public sealed class ScanProgressForm : Form
                     ApplyMode(Mode.FinishedThreats, Loc.T("Wykryto zagrożenia na nośniku!"));
                     _lblCount.Text = Loc.F("Na {0} znaleziono {1} elementów.", subject ?? Loc.T("nośniku"), threats);
                     _btnOpen.Text = Loc.T("Pokaż wyniki");
-                    StartAutoDismiss(15000);
+                    DismissAfter(15000);
                 }
                 else
                 {
                     ApplyMode(Mode.FinishedClean, Loc.T("Nośnik bezpieczny"));
                     _lblCount.Text = Loc.F("Skan {0} zakończony — bez zagrożeń.", subject ?? Loc.T("nośnika"));
-                    StartAutoDismiss(8000);
+                    DismissAfter(8000);
                 }
                 _lblFile.Visible = false;
                 break;
@@ -217,14 +145,14 @@ public sealed class ScanProgressForm : Form
                 _lblCount.Text = subject ?? Loc.T("Pobieranie bazy danych wirusów w trakcie…");
                 _lblFile.Visible = false;
                 _btnOpen.Text = Loc.T("Otwórz okno Malward");
-                _autoDismiss?.Stop();
+                DismissAfter(0);
                 break;
             case Mode.UpdatingFinished:
                 ApplyMode(mode, "Bazy zaktualizowane");
                 _lblCount.Text = Loc.T("Sygnatury wirusów są aktualne.");
                 _lblFile.Visible = false;
                 _btnOpen.Text = Loc.T("Otwórz okno Malward");
-                StartAutoDismiss(7000);
+                DismissAfter(7000);
                 break;
             case Mode.Running:
             default:
@@ -290,36 +218,6 @@ public sealed class ScanProgressForm : Form
         _                                           => Accent,
     };
 
-    private void StartAutoDismiss(int ms)
-    {
-        try { _autoDismiss?.Stop(); _autoDismiss?.Dispose(); } catch { }
-        _autoDismiss = new System.Windows.Forms.Timer { Interval = ms };
-        _autoDismiss.Tick += (_, _) => { _autoDismiss?.Stop(); Close(); };
-        _autoDismiss.Start();
-    }
-
-    private void PaintTitleBar(Graphics g, int h)
-    {
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-        g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-        int x = 12;
-        if (_logo != null)
-        {
-            int lh = 18, lw = Math.Max(1, lh * _logo.Width / _logo.Height);
-            g.DrawImage(_logo, new Rectangle(x, (h - lh) / 2, lw, lh));
-            x += lw + 8;
-        }
-        else
-        {
-            using var fb = new Font("Segoe UI", 10f, FontStyle.Bold);
-            TextRenderer.DrawText(g, "Malward", fb, new Point(x, (h - 18) / 2), _fg, TextFormatFlags.NoPadding);
-            x += TextRenderer.MeasureText("Malward", fb).Width + 8;
-        }
-        using var fc = new Font("Segoe UI", 8.5f);
-        TextRenderer.DrawText(g, Loc.T("Community Edition"), fc, new Point(x, (h - 15) / 2), _sub, TextFormatFlags.NoPadding);
-    }
-
     private void PaintHeader(Graphics g, int w, int h)
     {
         g.SmoothingMode = SmoothingMode.AntiAlias;
@@ -346,13 +244,13 @@ public sealed class ScanProgressForm : Form
         {
             using var fTitle = new Font("Segoe UI", 11f, FontStyle.Regular);
             using var fPct   = new Font("Segoe UI", 30f, FontStyle.Bold);
-            g.DrawString(_headline, fTitle, white, new PointF(M - 2, 14f));
-            g.DrawString($"{_pct} %", fPct, white, new PointF(M - 4, 36f));
+            g.DrawString(_headline, fTitle, white, new PointF(Pad - 2, 14f));
+            g.DrawString($"{_pct} %", fPct, white, new PointF(Pad - 4, 36f));
         }
         else
         {
             using var fHead = new Font("Segoe UI", 13f, FontStyle.Bold);
-            var area = new RectangleF(M - 2, 0, w * 0.52f - M, h);
+            var area = new RectangleF(Pad - 2, 0, w * 0.52f - Pad, h);
             using var fmt = new StringFormat { LineAlignment = StringAlignment.Center, Trimming = StringTrimming.None };
             g.DrawString(_headline, fHead, white, area, fmt);
         }
@@ -430,10 +328,8 @@ public sealed class ScanProgressForm : Form
 
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
-        try { _autoDismiss?.Dispose(); } catch { }
-        try { _logo?.Dispose(); } catch { }
-        try { _icoScan?.Dispose(); } catch { }
-        try { _icoUpdate?.Dispose(); } catch { }
+        _icoScan?.Dispose();
+        _icoUpdate?.Dispose();
         base.OnFormClosed(e);
     }
 

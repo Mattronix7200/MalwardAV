@@ -21,7 +21,8 @@ public sealed class ResidentIpc
     }
 
     public sealed record ShieldEvent(string Id, string Mode, string File, string Name,
-        string Detection, string? Action, long Ts, string Process = "", string Source = "");
+        string Detection, string? Action, long Ts, string Process = "", string Source = "", bool Behaviour = false,
+        bool Allow = false);
 
     public sealed record RemovableEvent(string Type, string Root, string? Detection, int Threats, long Ts,
         int Pct = 0, int Done = 0, int Total = 0, string? File = null);
@@ -32,7 +33,7 @@ public sealed class ResidentIpc
         string? FilePath = null,
 
         System.Collections.Generic.List<(string Stored, string Original)>? Quarantined = null,
-        string Action = "quarantine");
+        string Action = "quarantine", string Process = "");
 
     public (List<ShieldEvent> Threats, List<RemovableEvent> Removable, List<RestoredEvent> Restored) DrainAll()
     {
@@ -92,7 +93,7 @@ public sealed class ResidentIpc
                             Get(r, "id"), Get(r, "title"), Get(r, "body"),
                             rest, bkf, vss, pid, Get(r, "detection"), ts, paths,
                             Get(r, "file_path"), quarantined,
-                            action.Length > 0 ? action : "quarantine"));
+                            action.Length > 0 ? action : "quarantine", Get(r, "process")));
                     }
                     else
                     {
@@ -100,7 +101,9 @@ public sealed class ResidentIpc
                             Get(r, "id"), mode, Get(r, "file"), Get(r, "name"),
                             Get(r, "detection"),
                             r.TryGetProperty("action", out var a) ? a.GetString() : null,
-                            ts, Get(r, "process"), Get(r, "source")));
+                            ts, Get(r, "process"), Get(r, "source"),
+                            r.TryGetProperty("behaviour", out var bh) && bh.ValueKind == JsonValueKind.True,
+                            r.TryGetProperty("allow", out var al) && al.ValueKind == JsonValueKind.True));
                     }
                 }
                 catch { }

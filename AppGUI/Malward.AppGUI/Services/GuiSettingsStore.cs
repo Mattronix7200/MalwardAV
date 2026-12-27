@@ -47,6 +47,11 @@ public sealed class GuiSettingsStore
         }
     }
 
+    public void Update(Func<GuiSettings, GuiSettings> change)
+    {
+        lock (_lock) Write(change(Read()));
+    }
+
     public void Write(GuiSettings s)
     {
         lock (_lock)
@@ -55,7 +60,9 @@ public sealed class GuiSettingsStore
             {
                 var dir = Path.GetDirectoryName(_path);
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-                File.WriteAllText(_path, JsonSerializer.Serialize(s, _opts));
+                var draft = _path + ".new";
+                File.WriteAllText(draft, JsonSerializer.Serialize(s, _opts));
+                File.Move(draft, _path, overwrite: true);
             }
             catch {  }
         }

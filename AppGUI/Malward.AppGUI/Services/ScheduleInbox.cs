@@ -10,7 +10,7 @@ public static class ScheduleInbox
 {
     public static string Path => System.IO.Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
-        "Malward", "inbox", "scheduled-scan.txt");
+        "Malward", "data", "scheduled-scan.txt");
 
     public static bool TryHandOver(string[] args)
     {

@@ -9,6 +9,7 @@ namespace Malward.AppGUI;
 public partial class ShellWindow : Window, IShell, IFilePicker, IWebViewHost
 {
     private readonly AppHost _core;
+    private bool _exiting;
 
     public Microsoft.Web.WebView2.Wpf.WebView2? WebView { get; private set; }
 
@@ -34,7 +35,17 @@ public partial class ShellWindow : Window, IShell, IFilePicker, IWebViewHost
             try { await _core.OnShellLoadedAsync(); }
             catch (Exception ex) { CrashLog.Write("gui-init", ex, null); }
         };
-        Closing += (_, e) => _core.OnShellClosing(e);
+        Closing += (_, e) =>
+        {
+            if (!_exiting && _core.ShouldHideInsteadOfClose())
+            {
+                e.Cancel = true;
+                _core.OnExternalCloseRequest();
+                return;
+            }
+            _core.OnShellClosing(e);
+        };
+        System.Windows.Application.Current.SessionEnding += (_, _) => _exiting = true;
         Closed += (_, _) => _core.OnShellClosed();
         SourceInitialized += (_, _) => AllowDragDropFromLowerIntegrity();
 
@@ -189,7 +200,11 @@ public partial class ShellWindow : Window, IShell, IFilePicker, IWebViewHost
     void IShell.Minimize() => WindowChromeHelper.Minimize(this);
     void IShell.StartDrag() => WindowChromeHelper.StartDrag(this);
 
-    void IShell.Shutdown() => System.Windows.Application.Current.Shutdown();
+    void IShell.Shutdown()
+    {
+        _exiting = true;
+        System.Windows.Application.Current.Shutdown();
+    }
 
     bool IShell.Confirm(string text, string caption)
         => System.Windows.MessageBox.Show(this, text, caption,

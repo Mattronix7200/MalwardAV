@@ -45,6 +45,14 @@ public partial class AppHost
 
     internal void OnShellClosing(System.ComponentModel.CancelEventArgs e) => ShellClosing(e);
 
+    internal bool ShouldHideInsteadOfClose() => _tray != null && !HostMode && !WebMode;
+
+    internal void OnExternalCloseRequest()
+    {
+        CrashLog.Write("window", null, "close requested outside the window button: hidden to the tray instead");
+        HandleMessage("window.close", new System.Text.Json.Nodes.JsonObject());
+    }
+
     internal void OnShellClosed() => _closed = true;
 
     internal void OnShellDrop(System.Collections.Generic.List<string> files)

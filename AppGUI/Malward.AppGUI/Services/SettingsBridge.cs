@@ -86,7 +86,6 @@ public sealed class SettingsBridge
             ["memory_scan"] = true,
             ["memory_scan_check_whitelist"] = false,
             ["exceptions"] = new JsonArray(),
-            ["gui_theme"] = "light",
         };
     }
 
@@ -111,6 +110,7 @@ public sealed class SettingsBridge
                 "emulation_heuristic_enabled", "emulation_realtime_enabled", "emulation_max_threads",
                 "mla_script_scan_enabled", "heur_sensitivity",
                 "idle_scan_enabled", "idle_scan_minutes",
+                "gui_theme",
             };
             bool changed = false;
             foreach (var k in deadKeys)

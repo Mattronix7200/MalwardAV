@@ -1,3 +1,4 @@
+using System.Threading;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -19,6 +20,8 @@ public static class Startup
 
     public const string MutexName = "Local\\Malward.AppGUI.SingleInstance";
 
+    public const string ShowEventName = "Local\\Malward.AppGUI.Show";
+
     public static bool IsHeadlessCommand(string[] args) => args.Any(a =>
         a.Equals("--update-engine", StringComparison.OrdinalIgnoreCase));
 
@@ -31,24 +34,19 @@ public static class Startup
         if (paths.Count > 0) ScanInbox.Append(paths);
     }
 
-    public static void EnsureProgramDataWritable()
+    public static void EnsureProgramDataLocked()
     {
-        try
+        System.Threading.Tasks.Task.Run(() =>
         {
-            var dir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
-                "Malward", "inbox");
-            Directory.CreateDirectory(dir);
-
-            var psi = new ProcessStartInfo("icacls", $"\"{dir}\" /grant *S-1-5-11:(OI)(CI)M /C /Q")
+            try
             {
-                UseShellExecute = false, CreateNoWindow = true,
-                RedirectStandardOutput = true, RedirectStandardError = true,
-            };
-            using var p = Process.Start(psi);
-            p?.WaitForExit(5000);
-        }
-        catch { }
+                if (!Malward.ResidentShield.ProgramDataLock.IsInboxLocked(out _))
+                    Malward.ResidentShield.ProgramDataLock.LockInbox(_ => { });
+                if (!Malward.ResidentShield.ProgramDataLock.IsLocked(out _))
+                    Malward.ResidentShield.ProgramDataLock.LockProgramData(_ => { });
+            }
+            catch { }
+        });
     }
 
     public static void ActivateExistingInstance()
@@ -60,6 +58,15 @@ public static class Startup
                 .Concat(Process.GetProcessesByName("Malward.AppGUI"))
                 .Where(p => p.Id != my)
                 .ToList();
+            foreach (var p in others)
+            {
+                try { AllowSetForegroundWindow((uint)p.Id); } catch { }
+            }
+            if (EventWaitHandle.TryOpenExisting(ShowEventName, out var show))
+            {
+                using (show) show.Set();
+                return;
+            }
             foreach (var p in others)
             {
                 try

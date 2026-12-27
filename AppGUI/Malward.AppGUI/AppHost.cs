@@ -105,6 +105,37 @@ public partial class AppHost
     public bool HostMode { get; set; }
     public Action? OnOpenUi;
 
+    private System.Threading.EventWaitHandle? _showRequests;
+
+    private void ListenForShowRequests()
+    {
+        if (_showRequests != null) return;
+        try
+        {
+            _showRequests = new System.Threading.EventWaitHandle(false,
+                System.Threading.EventResetMode.AutoReset, Startup.ShowEventName);
+        }
+        catch (Exception ex)
+        {
+            CrashLog.Write("single-instance", ex, "show event unavailable");
+            return;
+        }
+        var t = new System.Threading.Thread(() =>
+        {
+            while (true)
+            {
+                try
+                {
+                    _showRequests.WaitOne();
+                    Ui.Send(OpenUiOrRestore);
+                }
+                catch (ObjectDisposedException) { return; }
+                catch (Exception ex) { CrashLog.Write("single-instance", ex, "show request failed"); }
+            }
+        }) { IsBackground = true, Name = "show-requests" };
+        t.Start();
+    }
+
     private void OpenUiOrRestore()
     {
         if (WebMode) { OpenInBrowser(); return; }
@@ -194,6 +225,7 @@ public partial class AppHost
                 _tray.MenuEnabled = false;
             }
             _tray.OnOpen = () => Ui.Send(OpenUiOrRestore);
+            ListenForShowRequests();
             _tray.OnScan = () => Ui.Send(() => { OpenUiOrRestore(); if (!HostMode) Navigate("#/scan/picker"); });
             _tray.OnQuarantine = () => Ui.Send(() => { OpenUiOrRestore(); if (!HostMode) Navigate("#/quarantine"); });
             _tray.OnUpdate = () => Ui.Send(() => { OpenUiOrRestore(); if (!HostMode) Navigate("#/update"); });
@@ -223,6 +255,14 @@ public partial class AppHost
                     Ui.Send(PushProtectionStatus);
                 });
             });
+
+            NetworkServiceController.Switched = (on, browsers) => Ui.Send(() => ShowBrowserRestart(on, browsers));
+
+            NetworkServiceController.DnsSilent = servers => Ui.Send(() => _tray?.NotifyBalloon(
+                Loc.T("Serwer DNS Twojej sieci nie odpowiada"),
+                servers.Length > 0
+                    ? Loc.F("Osłona sieciowa jest wyłączona, a serwer DNS tej sieci ({0}) nie odpowiada, więc strony mogą się nie otwierać. Ustaw inny serwer DNS w ustawieniach karty sieciowej.", servers)
+                    : Loc.T("Osłona sieciowa jest wyłączona, a karta sieciowa nie ma ustawionego serwera DNS, więc strony mogą się nie otwierać. Ustaw go w ustawieniach karty sieciowej.")));
 
             _tray.OnQuickScanBg = () => Ui.Send(StartQuickScanInBackground);
             _tray.OnUpdateBg    = () => Ui.Send(StartUpdateInBackground);
@@ -970,7 +1010,7 @@ public partial class AppHost
         _netTimer.Start();
     }
 
-    private void StartAutoUpdateTimer()
+    private void StartAutoUpdateTimer(bool checkNow = true)
     {
         _autoUpdateTimer?.Stop();
         var gs = _guiSettings?.Read() ?? new GuiSettings();
@@ -982,11 +1022,12 @@ public partial class AppHost
             try
             {
                 var us = new UpdateService(_settings?.Read(), _engineDir!, _scannerEdition);
-                await us.UpdateAllAsync(_ => { });
+                NoteUpdateCheck(await us.UpdateAllAsync(_ => { }));
             }
             catch {  }
         };
         _autoUpdateTimer.Start();
+        if (!checkNow) return;
 
         _ = Task.Run(async () =>
         {
@@ -996,11 +1037,24 @@ public partial class AppHost
             {
                 Ui.Send(() => PostToJs("engine.log", new { level = "info", msg = "Aktualizacja startowa: sprawdzanie baz…" }));
                 var us = new UpdateService(_settings?.Read(), _engineDir!, _scannerEdition);
-                await us.UpdateAllAsync(_ => { });
+                NoteUpdateCheck(await us.UpdateAllAsync(_ => { }));
                 Ui.Send(() => PostToJs("engine.version.refresh", new { }));
             }
             catch {  }
         });
+    }
+
+    private void NoteUpdateCheck(UpdateService.UpdateSummary summary)
+    {
+        if (summary.Failed.Contains("manifest") || _guiSettings == null) return;
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        bool noted = false;
+        _guiSettings.Update(current =>
+        {
+            noted = current.LastUpdateCheckUnix > 0;
+            return noted ? current with { LastUpdateCheckUnix = now } : current;
+        });
+        if (noted) Ui.Send(() => PostToJs("update.checked", new { unix = now }));
     }
 
     private static void MigrateGuiData(string engineDir)
@@ -1439,37 +1493,6 @@ public partial class AppHost
                 _tray?.SetBusy(BusyKind.Update);
                 _ = Task.Run(async () =>
                 {
-                    bool wasResidentRunning = false, wasNetworkRunning = false;
-                    string? pauseError = null;
-                    try
-                    {
-                        wasResidentRunning = _resident != null && _resident.IsRunning();
-                        wasNetworkRunning  = _network  != null && _network.State()  == "running";
-                        if (wasResidentRunning)
-                        {
-                            PostToJs("update.bytes", new { phase = "modules", status = "busy", msg = "Pauzuję ochronę rezydentną na czas aktualizacji…" });
-
-                            try
-                            {
-                                var (sok, serr) = await _resident!.StopAsync();
-                                if (!sok) pauseError = serr ?? "Nie udało się wstrzymać ochrony rezydentnej.";
-                            }
-                            catch (Exception ex) { pauseError = ex.Message; }
-                        }
-                        if (pauseError == null && wasNetworkRunning) { PostToJs("update.bytes", new { phase = "modules", status = "busy", msg = "Pauzuję osłonę sieciową na czas aktualizacji…" }); try { await _network!.StopAsync();  } catch { } }
-                    }
-                    catch (Exception ex) { pauseError ??= ex.Message; }
-
-                    if (pauseError != null)
-                    {
-                        PostToJs("update.done", new { success = false, error = pauseError });
-                        _tray?.SetBusy(BusyKind.None);
-                        _updateInProgress = false;
-                        try { if (_resident != null) await _resident.EnsureHostRunningAsync(); } catch { }
-                        Ui.Send(PushProtectionStatus);
-                        return;
-                    }
-
                     try
                     {
                         var us = new UpdateService(_settings?.Read(), _engineDir, _scannerEdition);
@@ -1491,7 +1514,7 @@ public partial class AppHost
                         await RunFirstRunPrebackupAsync((status, msg) =>
                             PostToJs("update.bytes", new { phase = "prebackup", component = "prebackup", status, msg }));
 
-                        PostToJs("update.done", new { success = true, changed = summary.ChangedFiles });
+                        PostToJs("update.done", new { success = summary.Failed.Count == 0, changed = summary.ChangedFiles, failed = summary.Failed });
                         _verify = FileVerification.Verify();
                         var iv = _verify.Issues.Select(i => new {
                             file = i.File, message = i.Description, critical = i.Critical
@@ -1517,22 +1540,16 @@ public partial class AppHost
                     {
                         _tray?.SetBusy(BusyKind.None);
                         _updateInProgress = false;
-
-                        try
-                        {
-                            if ((wasResidentRunning || wasNetworkRunning) && _resident != null)
-                                await _resident.EnsureHostRunningAsync();
-                        }
-                        catch { }
                         Ui.Send(PushProtectionStatus);
                     }
                 });
                 break;
             case "engine.version":
-                if (_engine == null) return;
                 _ = Task.Run(async () =>
                 {
-                    var v = await _engine!.RunVersionAsync();
+                    string v = "";
+                    try { if (_engine != null) v = await _engine.RunVersionAsync(); }
+                    catch (Exception ex) { CrashLog.Write("engine-version", ex, null); }
 
                     string guiVer;
                     try
@@ -1545,17 +1562,17 @@ public partial class AppHost
                     }
                     catch { guiVer = "—"; }
 
-                    string EffMTime(string vdebName, string overlayName)
+                    string EffMTime(string vdebName)
                     {
-                        var t = EffectiveDbWriteTime(vdebName, overlayName);
+                        var t = EffectiveDbWriteTime(vdebName);
                         return t.HasValue ? t.Value.ToString("yyyy-MM-dd HH:mm") : "—";
                     }
 
                     var dataDir = Path.Combine(_appDataDir, "data");
                     var vpsPath = Path.Combine(dataDir, "vps.vdeb");
                     var wlPath  = Path.Combine(dataDir, "rf-whitelist.vdeb");
-                    var vpsMTime = EffMTime("vps.vdeb", "vps-overlay.txt");
-                    var wlMTime  = EffMTime("rf-whitelist.vdeb", "rf-whitelist-overlay.txt");
+                    var vpsMTime = EffMTime("vps.vdeb");
+                    var wlMTime  = EffMTime("rf-whitelist.vdeb");
 
                     string vpsDbVer = _dbVersions?.VpsVersion(vpsPath) ?? "—";
                     string wlDbVer  = _dbVersions?.WhitelistVersion(wlPath) ?? "—";
@@ -1995,12 +2012,12 @@ public partial class AppHost
                 {
                     try
                     {
-                        var theme = data["theme"]?.GetValue<string>() ?? "auto";
-                        var lang = data["lang"]?.GetValue<string>() ?? "pl";
-                        var auto = data["autoUpdateEnabled"]?.GetValue<bool>() ?? true;
-                        var mins = Math.Max(15, data["autoUpdateMinutes"]?.GetValue<int>() ?? 60);
-
                         var existing = _guiSettings?.Read() ?? new GuiSettings();
+                        var theme = data["theme"]?.GetValue<string>() ?? existing.Theme;
+                        var lang = data["lang"]?.GetValue<string>() ?? existing.Lang;
+                        var auto = data["autoUpdateEnabled"]?.GetValue<bool>() ?? existing.AutoUpdateEnabled;
+                        var mins = Math.Max(15, data["autoUpdateMinutes"]?.GetValue<int>() ?? existing.AutoUpdateMinutes);
+
                         long last = data["lastUpdateCheckUnix"]?.GetValue<long>() ?? existing.LastUpdateCheckUnix;
 
                         string? prof = data.ContainsKey("activeProfile")
@@ -2022,7 +2039,8 @@ public partial class AppHost
                             CrashLog.Write("profile", null,
                                 $"profile saved: '{existing.ActiveProfile ?? "(none)"}' -> '{prof ?? "(none)"}'");
                         PostToJs("gui.settings.saved", new { ok = true });
-                        StartAutoUpdateTimer();
+                        if (auto != existing.AutoUpdateEnabled || mins != existing.AutoUpdateMinutes)
+                            StartAutoUpdateTimer(checkNow: auto && !existing.AutoUpdateEnabled);
                     }
                     catch (Exception ex) { PostToJs("gui.settings.saved", new { ok = false, error = ex.Message }); }
                     break;
@@ -2340,6 +2358,7 @@ public partial class AppHost
                                 watch_folders = s.WatchFolders,
                                 enabled = BackupIsEnabled(),
                                 running = _backupRunning,
+                                target_problem = s.TargetProblem.Length > 0 ? BackupEngineClient.ReasonText(s.TargetProblem, "") : "",
                             });
                         });
                     });
@@ -2476,7 +2495,6 @@ public partial class AppHost
                 {
                     if (!_backupClient.IsAvailable) { PostToJs("backup.state.data", new { available = false, enabled = false }); break; }
                     BackupSetEnabled(true);
-                    StartBackupScheduler();
                     SyncWatchProcess();
                     PostToJs("backup.state.data", new { available = true, enabled = true, running = _backupRunning });
 
@@ -2487,7 +2505,6 @@ public partial class AppHost
             case "backup.disable":
                 {
                     BackupSetEnabled(false);
-                    StopBackupScheduler();
                     SyncWatchProcess();
                     PostToJs("backup.state.data", new { available = _backupClient.IsAvailable, enabled = false, running = _backupRunning });
                     break;
@@ -2495,8 +2512,41 @@ public partial class AppHost
 
             case "backup.pick.folder":
                 {
-                    string? folder = Picker.PickFolder(Loc.T("Wybierz folder"));
-                    PostToJs("backup.pick.folder.data", new { folder, purpose = data?["purpose"]?.GetValue<string>() ?? "" });
+                    string purpose = data?["purpose"]?.GetValue<string>() ?? "";
+                    _ = Task.Run(async () =>
+                    {
+                        await Task.WhenAny(NetworkDrives.AttachAsync(), Task.Delay(3000));
+                        Ui.Send(() =>
+                        {
+                            string? folder = Picker.PickFolder(Loc.T("Wybierz folder"));
+                            PostToJs("backup.pick.folder.data", new { folder, purpose });
+                        });
+                    });
+                    break;
+                }
+
+            case "backup.drives.attach":
+                _ = NetworkDrives.AttachAsync();
+                break;
+
+            case "backup.target.check":
+                {
+                    string wanted = data?["path"]?.GetValue<string>()?.Trim() ?? "";
+                    if (wanted.Length == 0) break;
+                    _ = Task.Run(async () =>
+                    {
+                        var client = new BackupEngineClient();
+                        var target = await client.CheckTargetAsync(wanted);
+                        Ui.Send(() => PostToJs("backup.target.data", new
+                        {
+                            asked = wanted,
+                            path = target?.Path ?? wanted,
+                            ok = target?.Usable ?? false,
+                            network = target?.Network ?? false,
+                            free = target?.Free ?? 0,
+                            message = target?.Message ?? client.FailureText(),
+                        }));
+                    });
                     break;
                 }
 
@@ -2509,20 +2559,9 @@ public partial class AppHost
 
             case "backup.settings.write":
                 {
-                    try
-                    {
-                        var payload = data?["data"];
-                        if (payload != null && JsonNode.Parse(payload.ToJsonString()) is JsonObject obj)
-                        {
-                            _backupSettings.Merge(obj);
-
-                            if (BackupIsEnabled()) StartBackupScheduler();
-                            SyncWatchProcess();
-                            PostToJs("backup.settings.saved", new { ok = true });
-                        }
-                        else PostToJs("backup.settings.saved", new { ok = false, error = "bad payload" });
-                    }
-                    catch (Exception ex) { PostToJs("backup.settings.saved", new { ok = false, error = ex.Message }); }
+                    if (data?["data"] is JsonNode payload && JsonNode.Parse(payload.ToJsonString()) is JsonObject wantedSettings)
+                        _ = SaveBackupSettingsAsync(wantedSettings);
+                    else PostToJs("backup.settings.saved", new { ok = false, error = "bad payload" });
                     break;
                 }
 
@@ -3590,6 +3629,7 @@ public partial class AppHost
             }
 
             if (data == null) return;
+            if (rel == "index.html") data = WithStoredTheme(data);
             var ms = new MemoryStream(data, writable: false);
             var ct = AssetPack.ContentTypeFor(rel);
 
@@ -3598,6 +3638,13 @@ public partial class AppHost
             e.Response = resp;
         }
         catch {  }
+    }
+
+    private byte[] WithStoredTheme(byte[] page)
+    {
+        string theme = _guiSettings?.Read().Theme switch { "light" => "light", "dark" => "dark", _ => "auto" };
+        return System.Text.Encoding.UTF8.GetBytes(System.Text.Encoding.UTF8.GetString(page)
+            .Replace("data-theme=\"auto\"", $"data-theme=\"{theme}\""));
     }
 
     private bool _revealed;
@@ -4015,7 +4062,7 @@ public partial class AppHost
 
     private long _scanReqFirstSeenTicks;
 
-    private int _scanReqQueuedZgloszone = -1;
+    private int _scanReqQueuedReported = -1;
 
     private const int SCAN_REQ_STABLE_TICKS = 3;
 
@@ -4035,15 +4082,15 @@ public partial class AppHost
         {
             if (!_scanActive)
             {
-                var zlecenie = ScheduleInbox.TakeRequest();
-                if (zlecenie != null)
+                var scheduled = ScheduleInbox.TakeRequest();
+                if (scheduled != null)
                 {
                     PostToJs("engine.log", new
                     {
                         level = "info",
-                        msg = $"scheduled scan handed over by the task scheduler: {zlecenie.Value.Mode}",
+                        msg = $"scheduled scan handed over by the task scheduler: {scheduled.Value.Mode}",
                     });
-                    StartScheduledScan(zlecenie.Value.Mode, zlecenie.Value.Folders);
+                    StartScheduledScan(scheduled.Value.Mode, scheduled.Value.Folders);
                     return;
                 }
             }
@@ -4062,17 +4109,17 @@ public partial class AppHost
 
             if (_scanActive)
             {
-                int czeka = CountRequestLines(path);
-                if (czeka != _scanReqQueuedZgloszone)
+                int waiting = InboxFile.CountLines(path);
+                if (waiting != _scanReqQueuedReported)
                 {
-                    _scanReqQueuedZgloszone = czeka;
-                    PostToJs("scan.queued", new { count = czeka });
+                    _scanReqQueuedReported = waiting;
+                    PostToJs("scan.queued", new { count = waiting });
                 }
                 return;
             }
-            if (_scanReqQueuedZgloszone >= 0)
+            if (_scanReqQueuedReported >= 0)
             {
-                _scanReqQueuedZgloszone = -1;
+                _scanReqQueuedReported = -1;
                 PostToJs("scan.queued", new { count = 0 });
             }
 
@@ -4082,17 +4129,19 @@ public partial class AppHost
                 _tray?.Restore();
                 PostToJs("ui.navigate", new { hash = "#/scan/progress" });
             }
-            PostToJs("scan.collecting", new { count = CountRequestLines(path), done = false });
+            PostToJs("scan.collecting", new { count = InboxFile.CountLines(path), done = false });
 
             if (_scanReqStableTicks < SCAN_REQ_STABLE_TICKS) return;
             if (Environment.TickCount64 - _scanReqFirstSeenTicks < SCAN_REQ_MIN_COLLECT_MS) return;
 
-            var targets = File.ReadAllText(path)
+            var text = InboxFile.Take(path, out var problem);
+            if (problem != null)
+                PostToJs("engine.log", new { level = "warn", msg = $"context-menu scan request refused: {problem}" });
+            var targets = (text ?? "")
                 .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
                 .Select(t => t.Trim().Trim('"'))
                 .Where(t => !string.IsNullOrWhiteSpace(t))
                 .ToList();
-            try { File.Delete(path); } catch { }
             _scanReqLast = (-1, -1);
             _scanReqStableTicks = 0;
             _scanReqFirstSeenTicks = 0;
@@ -4113,20 +4162,6 @@ public partial class AppHost
         if (!_scanReqCollecting) return;
         _scanReqCollecting = false;
         PostToJs("scan.collecting", new { count = 0, done = true });
-    }
-
-    private static int CountRequestLines(string path)
-    {
-        try
-        {
-            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            using var sr = new StreamReader(fs);
-            int n = 0;
-            while (sr.ReadLine() is { } line)
-                if (!string.IsNullOrWhiteSpace(line)) n++;
-            return n;
-        }
-        catch { return 0; }
     }
 
     private void StartIpcPoller()
@@ -4173,83 +4208,6 @@ public partial class AppHost
             }
         };
         _ipcTimer.Start();
-    }
-
-    private void ShowRestoredFilesPopup(IReadOnlyList<ResidentIpc.RestoredEvent> batch)
-    {
-        if (WebMode)
-        {
-            foreach (var r in batch)
-                EventCentre.Report("behavior", r.Title, r.Detection, null, r.FilePath, r.Body);
-            PostToJs("events.changed", new { pending = EventCentre.PendingCount() });
-            return;
-        }
-
-        void Build()
-        {
-            try
-            {
-                var wpisy = batch.Select(r => new RichInfoPopupForm.Entry(
-                        Title: string.IsNullOrEmpty(r.Title) ? "Zatrzymano atak behawioralny" : r.Title,
-                        Detection: string.IsNullOrWhiteSpace(r.Detection) ? "Behaviour.Generic" : r.Detection,
-                        Path: string.IsNullOrWhiteSpace(r.FilePath) ? null : System.IO.Path.GetDirectoryName(r.FilePath),
-                        File: string.IsNullOrWhiteSpace(r.FilePath) ? null : System.IO.Path.GetFileName(r.FilePath),
-                        Process: r.Pid > 0 ? $"PID {r.Pid}" : null,
-                        Items: r.Paths,
-                        FullPath: string.IsNullOrWhiteSpace(r.FilePath) ? null : r.FilePath,
-                        QuarantineIds: BehaviourQuarantineIds(r)))
-                    .ToList();
-                if (wpisy.Count == 0) return;
-
-                bool decide = false;
-                try
-                {
-                    var rs = _residentSettings?.Read();
-                    decide = rs?["behavior_user_decides"]?.GetValue<bool>() ?? false;
-                    if ((rs?["behavior_action"]?.GetValue<string>() ?? "") == "ask") decide = true;
-                }
-                catch { }
-
-                bool wszystkieDymkiem = true;
-                foreach (var w in wpisy)
-                    if (!ReportDetectionToCentre("behavior", Loc.T("Zatrzymano atak behawioralny"), w, decide))
-                        wszystkieDymkiem = false;
-                if (wszystkieDymkiem) return;
-
-                bool dark = ResolveDark(_guiSettings?.Read()?.Theme ?? "auto");
-                RichInfoPopupForm.Group Grupa() => new()
-                {
-                    Kind = "behavior",
-                    BannerText = Loc.T("Zatrzymano atak behawioralny"),
-                    HeaderColor = System.Drawing.Color.FromArgb(0xC0, 0x2A, 0x2A),
-                    IconPng = AssetBytes("restoredfiles.png"),
-                    LogoPng = AssetBytes("logo.png") ?? AssetBytes("ic-logo.png"),
-                    ButtonText = Loc.T("Wyświetl szczegóły zdarzenia"),
-                    OnButton = () => OpenHipsEvents(),
-                    OnRestore = decide ? e => RestoreBehavioural(e, exclude: false) : null,
-                    OnRestoreAndExclude = decide ? e => RestoreBehavioural(e, exclude: true) : null,
-                };
-
-                var zywe = RichInfoPopupForm.Live;
-                if (zywe != null && wpisy.All(w => zywe.AppendLive("behavior", w))) return;
-
-                RichInfoPopupForm Zbuduj()
-                {
-                    var g = Grupa();
-                    g.Entries.Clear();
-                    foreach (var w in wpisy) g.Entries.Add(w);
-                    return new RichInfoPopupForm(dark, g, autoDismissSec: 45);
-                }
-
-                if (ShieldPopupHub.Report("behavior", "Zatrzymano atak behawioralny", () => Zbuduj()))
-                    return;
-
-                Zbuduj().Show();
-            }
-            catch { }
-        }
-        if (Ui.HasAccess) Build();
-        else Ui.Post((Build));
     }
 
     private async Task ImportBundleWithShieldsPausedAsync(UpdateService svc, string zipPath)
@@ -4307,71 +4265,6 @@ public partial class AppHost
             catch { }
             Ui.Send(PushProtectionStatus);
         }
-    }
-
-    private List<string> BehaviourQuarantineIds(ResidentIpc.RestoredEvent r)
-    {
-        var ids = new List<string>();
-        if (string.Equals(r.Action, "delete", StringComparison.OrdinalIgnoreCase)) return ids;
-        if (r.Quarantined is { Count: > 0 })
-        {
-            foreach (var q in r.Quarantined) ids.Add(ResidentQuarantineStore.IdPrefix + q.Stored);
-            return ids;
-        }
-        try
-        {
-            var since = DateTimeOffset.FromUnixTimeMilliseconds(r.Ts > 0 ? r.Ts : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()).AddMinutes(-3);
-            foreach (var it in _residentQuarantine?.Read() ?? new List<QuarantineItem>())
-            {
-                bool samePath = !string.IsNullOrEmpty(r.FilePath) && string.Equals(it.Path, r.FilePath, StringComparison.OrdinalIgnoreCase);
-                bool sameDet = !string.IsNullOrEmpty(r.Detection) && string.Equals(it.Detection, r.Detection, StringComparison.OrdinalIgnoreCase)
-                               && DateTimeOffset.TryParse(it.Time, out var t) && t >= since;
-                if (samePath || sameDet) ids.Add(it.Id);
-            }
-        }
-        catch { }
-        return ids;
-    }
-
-    private void RestoreBehavioural(RichInfoPopupForm.Entry e, bool exclude)
-    {
-        _ = Task.Run(() =>
-        {
-            int ok = 0, total = 0;
-            foreach (var id in e.QuarantineIds ?? Array.Empty<string>())
-            {
-                total++;
-                try { if (_residentQuarantine?.Restore(id, null) == true) ok++; } catch { }
-            }
-
-            string? excluded = null;
-            if (exclude && !string.IsNullOrWhiteSpace(e.FullPath))
-            {
-                try
-                {
-                    var cur = _residentSettings?.Read();
-                    var arr = (cur?["exclusions"] as JsonArray)?.DeepClone() as JsonArray ?? new JsonArray();
-                    bool present = arr.Any(n => string.Equals(n?["path"]?.GetValue<string>(), e.FullPath, StringComparison.OrdinalIgnoreCase));
-                    if (!present)
-                    {
-                        arr.Add(new JsonObject { ["path"] = e.FullPath, ["scope"] = "shield" });
-                        SyncExclusionsToShield(arr);
-                    }
-                    excluded = e.FullPath;
-                }
-                catch (Exception ex) { CrashLog.Write("behaviour-exclude", ex); }
-            }
-
-            Ui.Post((() =>
-            {
-                string msg = total == 0 ? "Nie ma czego przywracać (pliki zostały usunięte, nie przeniesione do kwarantanny)."
-                           : ok == total ? $"Przywrócono {ok} {(ok == 1 ? "plik" : ok < 5 ? "pliki" : "plików")} z kwarantanny."
-                           : $"Przywrócono {ok} z {total} plików — reszta pozostała w kwarantannie.";
-                if (excluded != null) msg += $" Dodano wyjątek osłony: {excluded}";
-                PostToJs("toast", new { level = ok == total ? "ok" : "warn", msg });
-                PostToJs("engine.log", new { level = "info", msg });
-            }));
-        });
     }
 
     private readonly HashSet<string> _shownIpAlerts = new(StringComparer.OrdinalIgnoreCase);
@@ -4643,8 +4536,8 @@ public partial class AppHost
         bool dymkiem = ReportShieldToCentre(events);
         if (dymkiem || WebMode) return;
 
-        var ask  = events.Where(e => e.Mode == "ask").ToList();
-        var auto = events.Where(e => e.Mode == "auto").ToList();
+        var ask  = events.Where(e => e.Mode == "ask" && !FromBehaviourShield(e)).ToList();
+        var auto = events.Where(e => e.Mode == "auto" && !FromBehaviourShield(e)).ToList();
 
         var theme = (_guiSettings?.Read().Theme) ?? "auto";
 
@@ -4662,9 +4555,11 @@ public partial class AppHost
 
         if (!showNotifs) return;
 
+        ShowBehaviourEvents(events.Where(FromBehaviourShield));
         if (auto.Count > 0) ShowAlertWindow("auto", auto, theme, sound);
         if (ask.Count  > 0) ShowAlertWindow("ask",  ask,  theme, sound);
     }
+
     private void ShowAlertWindow(string mode, List<ResidentIpc.ShieldEvent> items, string theme, bool sound)
     {
         if (WebMode)
@@ -4722,7 +4617,8 @@ public partial class AppHost
             {
                 bool dark = ResolveDark((_guiSettings?.Read()?.Theme) ?? "auto");
                 new ActionPopupForm(dark, title, message, primaryText, primary,
-                    secondaryText, secondary, autoDismissSec, iconPng).Show();
+                    secondaryText, secondary, autoDismissSec, iconPng,
+                    AssetBytes("logo.png") ?? AssetBytes("ic-logo.png")).Show();
             }
             catch { }
         }
@@ -4840,7 +4736,7 @@ public partial class AppHost
             bool dark = ResolveDark(_guiSettings?.Read()?.Theme ?? "auto");
             System.Drawing.Icon? icon = null;
             try { if (System.IO.File.Exists(appPath)) icon = System.Drawing.Icon.ExtractAssociatedIcon(appPath); } catch { }
-            new FirewallAlertForm(dark, new FirewallAlertForm.Info(appName, appPath, ipPort, detection),
+            new FirewallAlertForm(dark, new FirewallAlertForm.Info(appName, appPath, ipPort, detection, HarmfulProgram: true),
                 AssetBytes("firewall.png"), AssetBytes("logo.png") ?? AssetBytes("ic-logo.png"), icon).Show();
         }
         catch { }
@@ -5341,6 +5237,8 @@ public partial class AppHost
         public string? Label { get; init; }
         public int VtDetected { get; init; }
         public int VtTotal { get; init; }
+        public string? VpsName { get; init; }
+        public int FpVotes { get; init; }
     }
 
     private static string WriteCustomPlan(List<string> folders)
@@ -5349,8 +5247,21 @@ public partial class AppHost
         foreach (var f in folders)
             arr.Add(new JsonObject { ["path"] = f, ["ext"] = new JsonArray() });
         var plan = new JsonObject { ["name"] = "custom", ["folders"] = arr };
-        var path = Path.Combine(Path.GetTempPath(), $"malward-plan-{Guid.NewGuid():N}.json");
-        File.WriteAllText(path, plan.ToJsonString());
+        var name = $"scan-plan-{Guid.NewGuid():N}.json";
+        var dataDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Malward", "data");
+        string path;
+        try
+        {
+            Directory.CreateDirectory(dataDir);
+            path = Path.Combine(dataDir, name);
+            File.WriteAllText(path, plan.ToJsonString());
+        }
+        catch (UnauthorizedAccessException)
+        {
+            path = Path.Combine(Path.GetTempPath(), name);
+            File.WriteAllText(path, plan.ToJsonString());
+        }
         return path;
     }
 
@@ -5565,9 +5476,10 @@ public partial class AppHost
         const string PE = "ANALYZE-VERDICT:error";
         const string PL = "ANALYZE-LABEL:";   
         const string PV = "ANALYZE-VT:";
+        const string PD = "ANALYZE-VPS:";
         bool sawVerdict = false, detected = false;
-        string? det = null, err = null, label = null;
-        int vtDetected = 0, vtTotal = 0;
+        string? det = null, err = null, label = null, vpsName = null;
+        int vtDetected = 0, vtTotal = 0, fpVotes = 0;
 
         foreach (var line in lines)
         {
@@ -5579,6 +5491,14 @@ public partial class AppHost
                 if (!detected) detected = false;
             }
             else if (line.StartsWith(PL, StringComparison.Ordinal)) label = line[PL.Length..].Trim();
+            else if (line.StartsWith(PD, StringComparison.Ordinal))
+            {
+                var rest = line[PD.Length..];
+                int sep = rest.IndexOf(':');
+                if (sep > 0) { int.TryParse(rest[..sep], out fpVotes); vpsName = rest[(sep + 1)..].Trim(); }
+                else vpsName = rest.Trim();
+                if (vpsName.Length == 0) vpsName = "?";
+            }
             else if (line.StartsWith(PV, StringComparison.Ordinal))
             {
                 var parts = line[PV.Length..].Trim().Split('/');
@@ -5632,7 +5552,8 @@ public partial class AppHost
             ? new AnalyzeResult { Ok = true, Detected = true, Name = det, Source = "Cloud:scan", Path = path,
                                   Label = label, VtDetected = vtDetected, VtTotal = vtTotal }
             : new AnalyzeResult { Ok = true, Detected = false, Path = path,
-                                  Label = label, VtDetected = vtDetected, VtTotal = vtTotal };
+                                  Label = label, VtDetected = vtDetected, VtTotal = vtTotal,
+                                  VpsName = vpsName, FpVotes = fpVotes };
     }
 
     private List<string> RunSysRepairRaw(string[] args)
@@ -5654,6 +5575,8 @@ public partial class AppHost
             foreach (var a in args) psi.ArgumentList.Add(a);
             using var p = Process.Start(psi);
             if (p == null) return lines;
+            p.ErrorDataReceived += static (_, _) => { };
+            p.BeginErrorReadLine();
             string? line;
             while ((line = p.StandardOutput.ReadLine()) != null) lines.Add(line);
             p.WaitForExit(60_000);
@@ -5676,6 +5599,7 @@ public partial class AppHost
                 category = f.GetValueOrDefault("cat"),
                 tampered = f.GetValueOrDefault("tampered") == "1",
                 auto     = f.GetValueOrDefault("auto") == "1",
+                advisory = f.GetValueOrDefault("advisory") == "1",
                 desc     = f.GetValueOrDefault("desc"),
                 detail   = f.GetValueOrDefault("detail"),
             });
@@ -5721,6 +5645,7 @@ public partial class AppHost
                     var f = ParseKv(line);
                     var id = f.GetValueOrDefault("id") ?? "";
                     if (f.GetValueOrDefault("tampered") != "1" || disabled.Contains(id)) continue;
+                    if (f.GetValueOrDefault("advisory") == "1") continue;
                     var name = f.GetValueOrDefault("name") ?? id;
                     if (f.GetValueOrDefault("auto") == "1") tamperedAuto.Add((id, name));
                     else tamperedManual.Add((id, name));
@@ -5757,17 +5682,22 @@ public partial class AppHost
                         {
                             bool dark = ResolveDark(_guiSettings?.Read()?.Theme ?? "auto");
 
-                            RichInfoPopupForm Zbuduj() => new(dark,
-                                System.Drawing.Color.FromArgb(0x2C, 0x7B, 0xD6),
-                                repairIcon, "Przywrócono domyślne ustawienia systemu",
-                                "Malware zmieniło ustawienia systemu przez złośliwe oprogramowanie lub niepożądaną " +
-                                "czynność. Przywrócono domyślne, bezpieczne wartości.",
-                                names, "OK", null, autoDismissSec: 25,
-                                logoPng: AssetBytes("logo.png") ?? AssetBytes("ic-logo.png"));
+                            var entry = new RichInfoPopupForm.Entry("Przywrócono domyślne ustawienia systemu", "", null, null, null,
+                                names, "Złośliwe oprogramowanie lub niepożądana czynność zmieniły ustawienia systemu. " +
+                                       "Przywrócono domyślne, bezpieczne wartości.");
+                            if (RichInfoPopupForm.TryAppend("repair", entry)) return;
 
-                            if (!ShieldPopupHub.Report("repair", "Przywrócono domyślne ustawienia systemu",
-                                                       () => Zbuduj()))
-                                Zbuduj().Show();
+                            var group = new RichInfoPopupForm.Group
+                            {
+                                Kind = "repair",
+                                HeaderColor = System.Drawing.Color.FromArgb(0x2C, 0x7B, 0xD6),
+                                IconPng = repairIcon,
+                                LogoPng = AssetBytes("logo.png") ?? AssetBytes("ic-logo.png"),
+                                ButtonText = "OK",
+                                Mode = RichInfoPopupForm.BodyMode.Text,
+                            };
+                            group.Entries.Add(entry);
+                            new RichInfoPopupForm(dark, group, autoDismissSec: 25).Show();
                         }
                         catch { }
                     }
@@ -5821,9 +5751,7 @@ public partial class AppHost
             try
             {
                 _tray?.Restore();
-                Navigate("#/tools");
-                WebView!.CoreWebView2.ExecuteScriptAsync(
-                    "setTimeout(()=>document.querySelector('[data-tools-tab=\\\"hips\\\"]')?.click(),160);");
+                PostToJs("sysrepair.show", new { });
             }
             catch { }
         });
@@ -5964,7 +5892,7 @@ public partial class AppHost
         catch { }
     }
 
-    private DateTime? EffectiveDbWriteTime(string vdebName, string? overlayName)
+    private DateTime? EffectiveDbWriteTime(string vdebName)
     {
         try
         {
@@ -5977,8 +5905,7 @@ public partial class AppHost
                 try { if (File.Exists(p)) { var t = File.GetLastWriteTime(p); if (t > newest) newest = t; } }
                 catch { }
             }
-            if (!string.IsNullOrEmpty(overlayName)) Bump(Path.Combine(dataDir, overlayName));
-            Bump(Path.Combine(dataDir, "db-seq.json"));
+            foreach (var patch in Malward.Engine.Vdeb.StreamlinePack.SourceFiles(dataDir)) Bump(patch);
             return newest;
         }
         catch { return null; }
@@ -6013,7 +5940,7 @@ public partial class AppHost
         TimeSpan dbAge = TimeSpan.Zero;
         try
         {
-            var eff = EffectiveDbWriteTime("vps.vdeb", "vps-overlay.txt");
+            var eff = EffectiveDbWriteTime("vps.vdeb");
             if (eff.HasValue) dbAge = DateTime.Now - eff.Value;
             else dbMissing = true;
         }
@@ -6318,7 +6245,7 @@ public partial class AppHost
         catch { }
     }
 
-    private void ApplySettingsBundle(JsonObject bundle)
+    private void ApplySettingsBundle(JsonObject bundle, bool keepRules = true)
     {
         if (bundle["scanner"]  is JsonObject sc && _settings != null)
         { var scc = (JsonObject)sc.DeepClone(); StripMalwardExclusions(scc); _settings.Write(scc); }
@@ -6328,77 +6255,86 @@ public partial class AppHost
         if (bundle["backup"] is JsonObject bk && _backupClient?.IsAvailable == true)
             _backupSettings.Merge((JsonObject)bk.DeepClone());
 
-        if (bundle["hips"]     is JsonObject hp) ApplyHipsProfile(hp);
-
-        if (false && bundle["gui"] is JsonObject g)
-        {
-            try
-            {
-                var cur  = _guiSettings?.Read() ?? new GuiSettings();
-                string theme = g["theme"]?.GetValue<string>() ?? cur.Theme;
-                string lang  = g["lang"]?.GetValue<string>() ?? cur.Lang;
-                bool auto    = g["auto_update_enabled"]?.GetValue<bool>() ?? cur.AutoUpdateEnabled;
-                int mins     = g["auto_update_minutes"]?.GetValue<int>() ?? cur.AutoUpdateMinutes;
-
-                _guiSettings?.Write(cur with
-                {
-                    Theme = theme, Lang = lang, AutoUpdateEnabled = auto, AutoUpdateMinutes = mins,
-                });
-            }
-            catch { }
-        }
+        if (bundle["hips"]     is JsonObject hp) ApplyHipsProfile(hp, keepRules: keepRules);
     }
 
-    private void ApplyHipsProfile(JsonObject hp)
+    private void ApplyHipsProfile(JsonObject hp, bool keepSwitch = false, bool keepRules = true)
     {
         try
         {
             var path = Path.Combine(_appDataDir, "data", "hips-rules.json");
-            JsonNode? exceptions = null, learned = null;
+            JsonNode? exceptions = null, learned = null, learnedActions = null;
+            bool? enabled = null;
             try
             {
                 if (File.Exists(path) && JsonNode.Parse(File.ReadAllText(path)) is JsonObject cur)
                 {
-                    exceptions = cur["exceptions"]?.DeepClone();
-                    learned = cur["learned"]?.DeepClone();
+                    if (keepRules)
+                    {
+                        exceptions = cur["exceptions"]?.DeepClone();
+                        learned = cur["learned"]?.DeepClone();
+                        learnedActions = cur["learned_actions"]?.DeepClone();
+                    }
+                    if (keepSwitch) enabled = cur["enabled"]?.GetValue<bool>();
                 }
             }
             catch { }
             var o = new JsonObject
             {
-                ["enabled"] = hp["enabled"]?.GetValue<bool>() ?? true,
+                ["enabled"] = enabled ?? hp["enabled"]?.GetValue<bool>() ?? true,
                 ["tier"]    = hp["tier"]?.GetValue<string>() ?? "medium",
             };
             if (hp["level"]?.GetValue<string>() is string level && level.Length > 0) o["level"] = level;
             if (exceptions != null) o["exceptions"] = exceptions;
             if (learned != null) o["learned"] = learned;
+            if (learnedActions != null) o["learned_actions"] = learnedActions;
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             File.WriteAllText(path, o.ToJsonString());
         }
         catch (Exception ex) { CrashLog.Write("hips-profile", ex); }
     }
 
+    private JsonObject? LoadProfile(string name)
+        => _assets != null && _assets.TryGet($"profiles/{name}.json", out var data)
+            ? JsonNode.Parse(System.Text.Encoding.UTF8.GetString(data)) as JsonObject
+            : null;
+
+    private void ApplyProfileValues(JsonObject chosen, IReadOnlyList<JsonObject> all)
+    {
+        void Section(string name, bool stored, Func<JsonObject> read, Action<JsonObject> write)
+        {
+            if (chosen[name] is not JsonObject values) return;
+            write(stored
+                ? ProtectionProfile.Merge(read(), values, ProtectionProfile.DecidedKeys(all, name))
+                : (JsonObject)values.DeepClone());
+        }
+
+        if (_settings != null)
+            Section("scanner", File.Exists(_settings.SettingsFilePath), _settings.Read, _settings.Write);
+        if (_residentSettings != null)
+            Section("resident", _residentSettings.Exists, _residentSettings.Read, _residentSettings.Write);
+        if (_networkSettings != null)
+            Section("network", _networkSettings.Exists, _networkSettings.Read, _networkSettings.Write);
+        if (chosen["hips"] is JsonObject hips) ApplyHipsProfile(hips, keepSwitch: true);
+    }
+
     private void ApplySecurityProfile(string? name)
     {
         name = (name ?? "").Trim().ToLowerInvariant();
-        if (name is not ("low" or "medium" or "high" or "paranoic"))
+        if (!ProtectionProfile.Names.Contains(name))
         {
             PostToJs("settings.bundle.result", new { ok = false, action = "profile", error = "Nieznany profil." });
             return;
         }
         try
         {
-            if (_assets == null || !_assets.TryGet($"profiles/{name}.json", out var data))
+            var all = ProtectionProfile.Names.Select(LoadProfile).OfType<JsonObject>().ToList();
+            if (all.Count != ProtectionProfile.Names.Length)
             {
                 PostToJs("settings.bundle.result", new { ok = false, action = "profile", error = "Brak pliku profilu w pakiecie." });
                 return;
             }
-            if (JsonNode.Parse(System.Text.Encoding.UTF8.GetString(data)) is not JsonObject bundle)
-            {
-                PostToJs("settings.bundle.result", new { ok = false, action = "profile", error = "Nieprawidłowy plik profilu." });
-                return;
-            }
-            ApplySettingsBundle(bundle);
+            ApplyProfileValues(all[Array.IndexOf(ProtectionProfile.Names, name)], all);
             _ = ReloadModulesAfterSettingsChangeAsync();
             ApplyLolbinRulesForProfile(name);
             PostToJs("settings.bundle.result", new { ok = true, action = "profile", profile = name });
@@ -6412,32 +6348,32 @@ public partial class AppHost
     private void ApplyLolbinRulesForProfile(string profile)
     {
         if (!_fwAvailable) return;
-        if (profile == "low") return;
-        bool pelny = profile is "high" or "paranoic";
         _ = Task.Run(() =>
         {
             try
             {
-                var (created, skipped, err) = Malward.FWManager.FirewallRules.AddLolbinHardening(pelny);
-                var zakres = pelny ? "pełny" : "zalecany";
+                var (created, removed, err) = Malward.FWManager.FirewallRules.FitLolbinHardening(
+                    wanted: profile != "low", extended: profile is "high" or "paranoic");
                 if (err != null && created == 0)
                 {
                     Ui.Post((() => PostToJs("toast",
-                        new { level = "warn", msg = $"Reguły zapory dla profilu: {err}" })));
+                        new { level = "warn", msg = Loc.F("Reguły zapory dla profilu: {0}", err) })));
                     return;
                 }
 
-                if (created == 0) return;
+                if (created + removed == 0) return;
                 Ui.Post((() => PostToJs("toast", new
                 {
                     level = "info",
-                    msg = $"Profil {profile}: dodano {created} reguł zapory ({zakres} zestaw, pominięto {skipped}).",
+                    msg = removed == 0 ? Loc.F("Dodano reguły zapory dla wybranego profilu: {0}.", created)
+                        : created == 0 ? Loc.F("Usunięto reguły zapory poprzedniego profilu: {0}.", removed)
+                        : Loc.F("Reguły zapory dopasowano do profilu: dodano {0}, usunięto {1}.", created, removed),
                 })));
             }
             catch (Exception ex)
             {
                 Ui.Post((() => PostToJs("toast",
-                    new { level = "warn", msg = $"Reguły zapory dla profilu: {ex.Message}" })));
+                    new { level = "warn", msg = Loc.F("Reguły zapory dla profilu: {0}", ex.Message) })));
             }
         });
     }
@@ -6491,7 +6427,7 @@ public partial class AppHost
                 && _assets.TryGet("profiles/medium.json", out var data)
                 && JsonNode.Parse(System.Text.Encoding.UTF8.GetString(data)) is JsonObject bundle)
             {
-                ApplySettingsBundle(bundle);
+                ApplySettingsBundle(bundle, keepRules: false);
                 _ = ReloadModulesAfterSettingsChangeAsync();
                 ApplyLolbinRulesForProfile("medium");
                 PostToJs("settings.bundle.result", new { ok = true, action = "restore", profile = "medium" });
@@ -6727,7 +6663,7 @@ public partial class AppHost
         }
         if (!outcome.Ok)
         {
-            emit("err", _backupClient.LastError ?? "Nie udało się utworzyć kopii wstępnej");
+            emit("err", _backupClient.FailureText());
             return;
         }
 
@@ -6765,8 +6701,8 @@ public partial class AppHost
                 }
                 Ui.Send(() => PostToJs("backup.force.done", new
                 {
-                    ok = outcome.Ok, cancelled = outcome.Cancelled,
-                    error = outcome.Ok ? null : _backupClient.LastError,
+                    ok = outcome.Ok, cancelled = outcome.Cancelled, empty = outcome.Empty,
+                    error = outcome.Ok || outcome.Cancelled ? null : _backupClient.FailureText(),
                 }));
             }
             catch (Exception ex) { CrashLog.Write("initial-backup", ex, null); }
@@ -6878,7 +6814,7 @@ public partial class AppHost
             try
             {
                 var us = new UpdateService(_settings?.Read(), _engineDir, _scannerEdition);
-                await us.UpdateAllAsync(ev =>
+                var summary = await us.UpdateAllAsync(ev =>
                 {
                     int pct = (int)Math.Max(0, Math.Min(100, ev.OverallPct * 100));
                     Ui.Send(() =>
@@ -6893,6 +6829,7 @@ public partial class AppHost
                         pct = pct, speedBps = ev.SpeedBps, etaSec = ev.EtaSec, msg = ev.Message,
                     });
                 });
+                NoteUpdateCheck(summary);
             }
             catch (Exception ex) { PostToJs("engine.log", new { level = "error", msg = $"update: {ex.Message}" }); }
             finally
@@ -6992,7 +6929,7 @@ public partial class AppHost
 
     private void StartBackupScheduler()
     {
-        _backupSchedTimer?.Stop();
+        if (_backupSchedTimer != null) return;
         _backupSchedTimer = new UiTimer
         {
             Interval = TimeSpan.FromSeconds(60),
@@ -7001,10 +6938,43 @@ public partial class AppHost
         _backupSchedTimer.Start();
     }
 
-    private void StopBackupScheduler()
+    private async Task SaveBackupSettingsAsync(JsonObject wanted)
     {
-        _backupSchedTimer?.Stop();
-        _backupSchedTimer = null;
+        try
+        {
+            var stored = _backupSettings.Read();
+            string previousPath = stored["bkf_path"]?.GetValue<string>() ?? "";
+            string path = wanted["bkf_path"]?.GetValue<string>()?.Trim() ?? previousPath;
+            string warning = "";
+            if (path.Length > 0 && !string.Equals(path, previousPath, StringComparison.OrdinalIgnoreCase))
+            {
+                var client = new BackupEngineClient();
+                var target = await client.CheckTargetAsync(path);
+                if (target is { Usable: true }) wanted["bkf_path"] = path = target.Path;
+                else
+                {
+                    warning = target?.Message ?? client.FailureText();
+                    wanted["bkf_path"] = previousPath;
+                    CrashLog.Write("backup", null, $"backup location refused: {warning}");
+                }
+            }
+
+            string? previousSchedule = stored["schedule"]?.GetValue<string>();
+            string? schedule = wanted["schedule"]?.GetValue<string>();
+            if (schedule != null && !string.Equals(schedule, previousSchedule, StringComparison.Ordinal))
+            {
+                wanted["schedule_set_unix"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                CrashLog.Write("backup", null, $"schedule changed: {previousSchedule ?? "none"} -> {schedule}");
+            }
+            _backupSchedRetryAfter = DateTime.MinValue;
+            _backupSettings.Merge(wanted);
+            Ui.Send(() =>
+            {
+                SyncWatchProcess();
+                PostToJs("backup.settings.saved", new { ok = true, path = warning.Length == 0 ? path : null, warning });
+            });
+        }
+        catch (Exception ex) { Ui.Send(() => PostToJs("backup.settings.saved", new { ok = false, error = ex.Message })); }
     }
 
     private void SyncWatchProcess()
@@ -7032,8 +7002,6 @@ public partial class AppHost
                     Arguments = "watch",
                     UseShellExecute = false,
                     CreateNoWindow = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
                 });
                 PostToJs("engine.log", new { level = "info", msg = "BackupEngine: uruchomiono obserwację zmian plików (FsWatch)." });
             }
@@ -7081,12 +7049,54 @@ public partial class AppHost
             JsonObject cfg = _backupSettings.Read();
             string schedule = NormalizeBackupSchedule(cfg["schedule"]?.GetValue<string>() ?? "off");
             if (!BackupServiceController.ScheduleActive(schedule)) return;
-            var last = BackupLastRunLocal();
-            var next = BackupServiceController.NextFire(schedule, last == DateTime.MinValue ? null : last);
-            if (DateTime.Now >= next)
-                await RunManualBackupAsync(trigger: "schedule");
+            var now = DateTime.Now;
+            if (now < _backupSchedRetryAfter) return;
+            if (!BackupServiceController.IsDue(schedule, BackupScheduleReference(), now)) return;
+            CrashLog.Write("backup", null, $"scheduled run due ({schedule})");
+            await RunManualBackupAsync(trigger: "schedule");
+            if (BackupServiceController.IsDue(schedule, BackupScheduleReference(), DateTime.Now))
+            {
+                _backupSchedRetryAfter = DateTime.Now.AddMinutes(15);
+                CrashLog.Write("backup", null, $"scheduled run failed, next attempt in 15 min: {_backupClient.LastError}");
+                if (DateTime.Now - _backupFailureShown > TimeSpan.FromHours(12))
+                {
+                    _backupFailureShown = DateTime.Now;
+                    _tray?.NotifyBalloon(Loc.T("Kopia zapasowa nie powstała"), _backupClient.FailureText());
+                }
+            }
+        }
+        catch (Exception ex) { CrashLog.Write("backup", ex, "scheduled run"); }
+    }
+
+    private DateTime _backupSchedRetryAfter = DateTime.MinValue;
+    private DateTime _backupFailureShown = DateTime.MinValue;
+
+    private DateTime BackupScheduleReference()
+    {
+        var latest = BackupLastRunLocal();
+        try
+        {
+            var set = _backupSettings.Read()["schedule_set_unix"]?.GetValue<long>() ?? 0;
+            if (set > 0)
+            {
+                var chosen = DateTimeOffset.FromUnixTimeSeconds(set).LocalDateTime;
+                if (chosen > latest) latest = chosen;
+            }
         }
         catch { }
+        try
+        {
+            if (File.Exists(InitialBackupSkipMarker))
+            {
+                var skipped = File.GetLastWriteTime(InitialBackupSkipMarker);
+                if (skipped > latest) latest = skipped;
+            }
+        }
+        catch { }
+        if (latest != DateTime.MinValue) return latest;
+
+        try { _backupSettings.Merge(new JsonObject { ["schedule_set_unix"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds() }); } catch { }
+        return DateTime.Now;
     }
 
     private readonly SemaphoreSlim _initialBackupGate = new(1, 1);
@@ -7125,8 +7135,8 @@ public partial class AppHost
     private async Task<bool> TryFirstBackupWithoutWaitingAsync()
     {
         var choice = await ResolveInitialBackupAsync();
-        if (choice is "done" or "unavailable") return false;
-        if (choice is "pending" or "skip") return true;
+        if (choice is "done" or "unavailable" or "skip") return false;
+        if (choice is "pending") return true;
         StartInitialBackupInBackground();
         return true;
     }
@@ -7146,9 +7156,13 @@ public partial class AppHost
         PostToJs("backup.status.refresh", new { running = true });
         try
         {
-            var ok = await _backupClient.BackupNowAsync(trigger);
-            if (ok) BackupSetLastRunNow();
-            Ui.Send(() => PostToJs("backup.force.done", new { ok, error = ok ? null : _backupClient.LastError }));
+            var outcome = await _backupClient.BackupNowAsync(trigger);
+            if (outcome.Ok) BackupSetLastRunNow();
+            Ui.Send(() => PostToJs("backup.force.done", new
+            {
+                ok = outcome.Ok, cancelled = outcome.Cancelled, empty = outcome.Empty,
+                error = outcome.Ok || outcome.Cancelled ? null : _backupClient.FailureText(),
+            }));
         }
         finally
         {

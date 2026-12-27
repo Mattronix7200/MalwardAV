@@ -188,9 +188,7 @@ public partial class AppHost
                 $"repair quarantine \"{file}\" --detection \"{det}\"")
             {
                 UseShellExecute = false, CreateNoWindow = true,
-                RedirectStandardOutput = true, RedirectStandardError = true,
             };
-            psi.Environment["MALWARD_MACHINE_OUTPUT"] = "1";
             using (var p = System.Diagnostics.Process.Start(psi)) { p?.WaitForExit(60000); }
 
             try

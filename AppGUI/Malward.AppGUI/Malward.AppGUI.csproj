@@ -38,6 +38,10 @@
   <ItemGroup>
     <Compile Include="..\..\NetworkScannerSDK\AdBlock\AdListCatalog.cs"
              Link="AdBlock\AdListCatalog.cs" />
+    <Compile Include="..\..\ResidentShieldSDK\ProgramDataLock.cs"
+             Link="Shared\ProgramDataLock.cs" />
+    <Compile Include="..\..\ResidentShieldSDK\ScanRequestPolicy.cs"
+             Link="Shared\ScanRequestPolicy.cs" />
   </ItemGroup>
 
   <ItemGroup>

@@ -489,16 +489,25 @@ public sealed class ProgramUpdateService
     {
         try
         {
-            var exe = Path.Combine(stagingRoot, "mwupdate.exe");
-            if (!File.Exists(exe)) return (false, "Nie znaleziono instalatora aktualizacji.");
+            var root = Path.GetFullPath(stagingRoot).TrimEnd('\\');
+            var staging = Path.GetFullPath(StagingDir).TrimEnd('\\');
+            var exe = Path.Combine(root, "mwupdate.exe");
+            if (!(root + "\\").StartsWith(staging + "\\", StringComparison.OrdinalIgnoreCase) || !File.Exists(exe))
+            {
+                Log($"[update] REJECTED: the installer is not inside the staging folder: {root}");
+                return (false, "Nie znaleziono instalatora aktualizacji.");
+            }
+
+            var (signed, why) = VerifyStagedSignatures(root);
+            if (!signed) return (false, "Podpis aktualizacji jest nieprawidłowy — instalacja przerwana. " + why);
 
             var psi = new ProcessStartInfo(exe)
             {
                 UseShellExecute = true,
-                WorkingDirectory = stagingRoot,
+                WorkingDirectory = root,
                 Verb = "runas",
             };
-            psi.ArgumentList.Add("--staging");  psi.ArgumentList.Add(stagingRoot);
+            psi.ArgumentList.Add("--staging");  psi.ArgumentList.Add(root);
             psi.ArgumentList.Add("--install");  psi.ArgumentList.Add(_installDir);
             psi.ArgumentList.Add("--wait-pid"); psi.ArgumentList.Add(Environment.ProcessId.ToString());
             if (relaunch) psi.ArgumentList.Add("--relaunch");

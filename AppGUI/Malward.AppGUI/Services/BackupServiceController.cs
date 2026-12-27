@@ -99,6 +99,50 @@ public static class BackupServiceController
         return DateTime.MaxValue;
     }
 
+    public static bool IsDue(string schedule, DateTime lastFireLocal, DateTime nowLocal)
+    {
+        if (!ScheduleActive(schedule)) return false;
+        try
+        {
+            if (schedule.StartsWith("everyN:", StringComparison.OrdinalIgnoreCase))
+            {
+                int mins = int.Parse(schedule["everyN:".Length..], CultureInfo.InvariantCulture);
+                if (mins < 1) mins = 1;
+                return lastFireLocal == DateTime.MinValue || nowLocal >= lastFireLocal.AddMinutes(mins);
+            }
+            var prev = PreviousFire(schedule, nowLocal);
+            if (prev == DateTime.MinValue) return false;
+            return lastFireLocal == DateTime.MinValue || prev > lastFireLocal;
+        }
+        catch { return false; }
+    }
+
+    public static DateTime PreviousFire(string schedule, DateTime nowLocal)
+    {
+        try
+        {
+            if (schedule.StartsWith("dailyAt:", StringComparison.OrdinalIgnoreCase))
+            {
+                var (h, m) = Hm(schedule["dailyAt:".Length..]);
+                var t = new DateTime(nowLocal.Year, nowLocal.Month, nowLocal.Day, h, m, 0);
+                return t > nowLocal ? t.AddDays(-1) : t;
+            }
+            if (schedule.StartsWith("weeklyAt:", StringComparison.OrdinalIgnoreCase))
+            {
+                var rest = schedule["weeklyAt:".Length..];
+                int c = rest.IndexOf(':');
+                int dow = int.Parse(rest[..c], CultureInfo.InvariantCulture);
+                var (h, m) = Hm(rest[(c + 1)..]);
+                var t = new DateTime(nowLocal.Year, nowLocal.Month, nowLocal.Day, h, m, 0);
+                int back = ((int)nowLocal.DayOfWeek - (dow % 7) + 7) % 7;
+                t = t.AddDays(-back);
+                return t > nowLocal ? t.AddDays(-7) : t;
+            }
+        }
+        catch { }
+        return DateTime.MinValue;
+    }
+
     private static (int, int) Hm(string hm)
     {
         var p = hm.Split(':');

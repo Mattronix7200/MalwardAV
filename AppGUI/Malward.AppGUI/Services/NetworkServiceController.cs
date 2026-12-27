@@ -108,12 +108,16 @@ public sealed class NetworkServiceController
         {
             await RetireLegacyServiceAsync();
 
+            bool changed = State() != "running";
             WriteEnabledFlag(true);
             var host = new ResidentServiceController(ResidentServiceController.FindShieldHost() ?? "");
             if (!host.IsInstalled())
                 return (false, "Usługa ochrony nie jest zainstalowana — zainstaluj ją, aby korzystać z osłony sieciowej.");
 
-            return await host.EnsureHostRunningAsync();
+            var browsers = changed ? RunningBrowsers.Open() : new();
+            var result = await host.EnsureHostRunningAsync();
+            if (result.ok && browsers.Count > 0) Switched?.Invoke(true, browsers);
+            return result;
         }
         catch (Exception ex) { return (false, ex.Message); }
     }
@@ -122,7 +126,10 @@ public sealed class NetworkServiceController
     {
         try
         {
+            var browsers = State() == "running" ? RunningBrowsers.Open() : new();
             WriteEnabledFlag(false);
+            _ = Task.Run(ReportSilentDnsAsync);
+            if (browsers.Count > 0) Switched?.Invoke(false, browsers);
             await RetireLegacyServiceAsync();
             var host = new ResidentServiceController(ResidentServiceController.FindShieldHost() ?? "");
             if (!host.IsInstalled() || !host.IsRunning()) return (true, null);
@@ -132,6 +139,22 @@ public sealed class NetworkServiceController
             return (true, null);
         }
         catch (Exception ex) { return (false, ex.Message); }
+    }
+
+    public static Action<string>? DnsSilent { get; set; }
+
+    public static Action<bool, List<RunningBrowsers.Browser>>? Switched { get; set; }
+
+    private static async Task ReportSilentDnsAsync()
+    {
+        try
+        {
+            await Task.Delay(TimeSpan.FromSeconds(8));
+            if (ReadEnabledFlag()) return;
+            var servers = await DnsHealth.SilentServersAsync();
+            if (servers != null && !ReadEnabledFlag()) DnsSilent?.Invoke(servers);
+        }
+        catch { }
     }
 
     private async Task RetireLegacyServiceAsync()

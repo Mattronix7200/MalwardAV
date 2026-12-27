@@ -13,6 +13,43 @@ public sealed class BackupEngineClient
 {
     public string? LastError { get; private set; }
 
+    public string LastReason { get; private set; } = "";
+
+    public string FailureText() => ReasonText(LastReason, LastError ?? "");
+
+    public static string ReasonText(string reason, string detail) => reason switch
+    {
+        "denied"       => Loc.T("Brak prawa zapisu w miejscu przeznaczonym na kopię."),
+        "credentials"  => Loc.T("Dysk sieciowy wymaga zalogowania. Otwórz go w Eksploratorze plików z opcją zapamiętania hasła i spróbuj ponownie."),
+        "unreachable"  => Loc.T("Dysk sieciowy jest niedostępny. Sprawdź, czy urządzenie jest włączone i podłączone do tej samej sieci."),
+        "not_found"    => Loc.T("Wskazany folder nie istnieje albo dysk jest odłączony."),
+        "read_only"    => Loc.T("Dysk przeznaczony na kopię jest zabezpieczony przed zapisem."),
+        "space"        => Loc.T("Za mało wolnego miejsca na dysku z kopią zapasową."),
+        "not_absolute" => Loc.T("Podaj pełną ścieżkę, na przykład D:\\Kopie albo \\\\serwer\\kopie."),
+        _              => Loc.F("Nie można zapisać kopii zapasowej: {0}", detail),
+    };
+
+    public Task<BackupTarget?> CheckTargetAsync(string path)
+        => RunJson($"target {Q(path.TrimEnd('\\') + (path.TrimEnd('\\').EndsWith(':') ? "/" : ""))}", el => new BackupTarget
+        {
+            Path = GetStr(el, "path"),
+            Network = el.TryGetProperty("network", out var n) && n.ValueKind == JsonValueKind.True,
+            Usable = el.TryGetProperty("usable", out var u) && u.ValueKind == JsonValueKind.True,
+            Message = el.TryGetProperty("usable", out var k) && k.ValueKind == JsonValueKind.True
+                ? "" : ReasonText(GetStr(el, "reason"), GetStr(el, "detail")),
+            Free = GetLong(el, "free"),
+        }, timeoutMs: 60000);
+
+    public Task<List<BackupDrive>?> NetworkDrivesAsync()
+        => RunJson("drives", el =>
+        {
+            var list = new List<BackupDrive>();
+            if (el.TryGetProperty("drives", out var arr) && arr.ValueKind == JsonValueKind.Array)
+                foreach (var e in arr.EnumerateArray())
+                    list.Add(new BackupDrive { Letter = GetStr(e, "letter"), Remote = GetStr(e, "remote") });
+            return list;
+        }, timeoutMs: 20000);
+
     private static string? ExePath => BackupServiceController.FindBkmonitor();
 
     public bool IsAvailable => ExePath != null && File.Exists(ExePath);
@@ -24,13 +61,14 @@ public sealed class BackupEngineClient
             BkfSize   = GetLong(el, "bkf_size"),
             SnapCount = (int)GetLong(el, "snap_count"),
             Schedule  = GetStr(el, "schedule"),
+            TargetProblem = GetStr(el, "target_problem"),
             NextFire  = GetStr(el, "next_fire"),
             CompressionMode = (int)GetLong(el, "compression_mode"),
             OnFileChange = el.TryGetProperty("on_file_change", out var ofc) && ofc.ValueKind == JsonValueKind.True,
             WatchFolders = el.TryGetProperty("watch_folders", out var wf) && wf.ValueKind == JsonValueKind.Array
                 ? wf.EnumerateArray().Select(e => e.GetString() ?? "").Where(s => s.Length > 0).ToList()
                 : new List<string>(),
-        }, timeoutMs: 8000);
+        }, timeoutMs: 45000);
 
     public Task<List<SnapshotInfo>?> SnapshotListAsync()
         => RunJson("list", el =>
@@ -63,9 +101,6 @@ public sealed class BackupEngineClient
             return list;
         }, timeoutMs: 60000);
 
-    public Task<bool> BackupNowAsync(string trigger = "manual")
-        => RunBool($"backup --trigger {trigger}", "snap_id", timeoutMs: 30 * 60 * 1000);
-
     public Task<BackupEstimate?> EstimateAsync()
         => RunJson("estimate", el => new BackupEstimate
         {
@@ -95,10 +130,11 @@ public sealed class BackupEngineClient
     }
 
     public async Task<BackupRunOutcome> BackupNowAsync(string trigger,
-                                                       Action<long, long, long, long>? onProgress,
-                                                       CancellationToken ct)
+                                                       Action<long, long, long, long>? onProgress = null,
+                                                       CancellationToken ct = default)
     {
         LastError = null;
+        LastReason = "";
         var exe = ExePath;
         if (exe == null) { LastError = "nie znaleziono bkmonitor.exe"; return new BackupRunOutcome(); }
 
@@ -120,6 +156,8 @@ public sealed class BackupEngineClient
             using var p = Process.Start(psi);
             if (p == null) { LastError = "nie udało się uruchomić bkmonitor.exe"; return new BackupRunOutcome(); }
 
+            p.ErrorDataReceived += static (_, _) => { };
+            p.BeginErrorReadLine();
             using var stop = ct.Register(() => RequestCancel());
 
             string? json = null;
@@ -146,6 +184,7 @@ public sealed class BackupEngineClient
             if (!(root.TryGetProperty("ok", out var okEl) && okEl.ValueKind == JsonValueKind.True))
             {
                 LastError = root.TryGetProperty("error", out var e) ? e.GetString() : "operacja nieudana";
+                LastReason = GetStr(root, "reason");
                 return new BackupRunOutcome();
             }
 
@@ -281,6 +320,7 @@ public sealed class BackupEngineClient
     private async Task<(bool ok, JsonElement? result)> RunAndParse(string args, int timeoutMs)
     {
         LastError = null;
+        LastReason = "";
         var exe = ExePath;
         if (exe == null) { LastError = "nie znaleziono bkmonitor.exe"; return (false, null); }
 
@@ -316,6 +356,7 @@ public sealed class BackupEngineClient
             if (!ok)
             {
                 LastError = rootEl.TryGetProperty("error", out var errEl) ? errEl.GetString() : "operacja nieudana";
+                LastReason = GetStr(rootEl, "reason");
                 return (false, null);
             }
             if (rootEl.TryGetProperty("result", out var resEl))
@@ -341,8 +382,24 @@ public sealed class BackupEngineClient
     private static long GetLong(JsonElement e, string p) => e.TryGetProperty(p, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetInt64() : 0;
 }
 
+public sealed class BackupTarget
+{
+    public string Path { get; set; } = "";
+    public bool Network { get; set; }
+    public bool Usable { get; set; }
+    public string Message { get; set; } = "";
+    public long Free { get; set; }
+}
+
+public sealed class BackupDrive
+{
+    public string Letter { get; set; } = "";
+    public string Remote { get; set; } = "";
+}
+
 public sealed class BackupStatus
 {
+    public string TargetProblem { get; set; } = "";
     public string BkfPath { get; set; } = "";
     public long BkfSize { get; set; }
     public int SnapCount { get; set; }

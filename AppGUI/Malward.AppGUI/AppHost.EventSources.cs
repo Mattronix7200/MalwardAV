@@ -112,7 +112,19 @@ public partial class AppHost
 
                 var ipc = _residentIpc;
                 var id = e.Id;
-                var wpis = EventCentre.Ask("realtime", tytul, e.Detection, proces, e.File, null,
+                var wpis = e.Allow
+                    ? EventCentre.Ask("behavior", tytul, e.Detection, proces, e.File, null,
+                        new List<EventCentre.Choice>
+                        {
+                            new("block", "Zablokuj i cofnij zmiany", Primary: true),
+                            new("allow", AllowText(e.File)),
+                        },
+                        new Dictionary<string, Action>
+                        {
+                            ["block"] = () => ipc.WriteDecision(id, "block"),
+                            ["allow"] = () => ipc.WriteDecision(id, "allow"),
+                        })
+                    : EventCentre.Ask("realtime", tytul, e.Detection, proces, e.File, null,
                     new List<EventCentre.Choice>
                     {
                         new("quarantine", "Przenieś do kwarantanny", Primary: true),
@@ -152,39 +164,5 @@ public partial class AppHost
         catch (Exception ex) { CrashLog.Write("event-centre", ex, "firewall malware alert"); }
     }
 
-    private bool ReportDetectionToCentre(string rodzaj, string tytul,
-                                        RichInfoPopupForm.Entry e, bool mozeDecydowac)
-    {
-        try
-        {
-            string? szczegoly = e.Items is { Count: > 0 } ? string.Join(" · ", e.Items) : e.Body;
-            string? sciezka = e.FullPath ?? e.Path;
 
-            bool jestCoPrzywracac = mozeDecydowac && e.QuarantineIds is { Count: > 0 };
-            if (!jestCoPrzywracac)
-            {
-                var zgloszenie = EventCentre.Report(rodzaj, tytul, e.Detection, e.Process, sciezka, szczegoly);
-                return NotificationsEnabled() ? ReportByBalloon(zgloszenie) : WebMode;
-            }
-
-            var akcje = new List<EventCentre.Choice>
-            {
-                new("keep",    "Zostaw w kwarantannie", Primary: true),
-                new("restore", "Przywróć plik"),
-                new("trust",   "Przywróć i nie blokuj ponownie"),
-            };
-            var odpowiedzi = new Dictionary<string, Action>
-            {
-                ["keep"] = () => { },
-                ["restore"] = () => RestoreBehavioural(e, exclude: false),
-                ["trust"]   = () => RestoreBehavioural(e, exclude: true),
-            };
-
-            var wpis = EventCentre.Ask(rodzaj, tytul, e.Detection, e.Process, sciezka,
-                                       szczegoly, akcje, odpowiedzi);
-            return ReportByBalloon(wpis);
-        }
-        catch (Exception ex) { CrashLog.Write("event-centre", ex, "detection prompt"); }
-        return false;
-    }
 }

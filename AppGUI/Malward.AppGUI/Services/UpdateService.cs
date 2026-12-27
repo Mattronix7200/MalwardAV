@@ -8,6 +8,7 @@ using System.Net.Http;
 using System.Net.Http.Json;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
+using Malward.Engine.Vdeb;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
@@ -306,7 +307,7 @@ public sealed class UpdateService
                     }
                     else
                     {
-                        File.Move(staging, target, overwrite: true);
+                        DatabaseFile.Replace(staging, target);
                         imported++;
                         importedNames.Add(targetName);
                     }
@@ -315,15 +316,8 @@ public sealed class UpdateService
                 bytes += entry.Length;
             }
 
-            var seqStore = LoadSeqStore();
-            void Rebase(string db, long? seq)
-            {
-                if (seq.HasValue) seqStore[db] = seq.Value; else seqStore.Remove(db);
-                ClearOverlay(Path.Combine(DataDir, OverlayFileFor(db)));
-            }
-            if (importedNames.Contains("vps.vdeb")) Rebase("vps", vpsSeq);
-            if (importedNames.Contains("rf-whitelist.vdeb")) Rebase("whitelist", wlSeq);
-            SaveSeqStore(seqStore);
+            if (importedNames.Contains("vps.vdeb")) StreamlinePack.Rebase(DataDir, StreamlinePack.Threats, vpsSeq ?? -1);
+            if (importedNames.Contains("rf-whitelist.vdeb")) StreamlinePack.Rebase(DataDir, StreamlinePack.Trusted, wlSeq ?? -1);
             if (vpsVer != null || wlVer != null)
             {
                 try { DbVersionStore.WriteServerVersions(DbVersionStore.CachePathFor(Path.GetDirectoryName(DataDir)!), vpsVer, wlVer); }
@@ -356,12 +350,12 @@ public sealed class UpdateService
         : url.Contains("urls") ? "urls"
         : "";
 
-    public sealed record UpdateSummary(bool AnyChanged, List<string> ChangedFiles);
+    public sealed record UpdateSummary(bool AnyChanged, List<string> ChangedFiles, List<string> Failed);
 
-    private static readonly (string Db, string Vdeb, string Overlay)[] DeltaDbs =
+    private static readonly (string Db, string Vdeb)[] DeltaDbs =
     {
-        ("vps",       "vps.vdeb",         "vps-overlay.txt"),
-        ("whitelist", "rf-whitelist.vdeb", "rf-whitelist-overlay.txt"),
+        (StreamlinePack.Threats, "vps.vdeb"),
+        (StreamlinePack.Trusted, "rf-whitelist.vdeb"),
     };
 
     private sealed record DbInfoEntry(long Seq, long BaseSeq, bool DeltaAvailable,
@@ -374,7 +368,7 @@ public sealed class UpdateService
         [property: JsonPropertyName("added")]    List<string>? Added = null,
         [property: JsonPropertyName("removed")]  List<string>? Removed = null);
 
-    private enum DeltaOutcome { UpToDate, AppliedDelta, NeedFull }
+    private enum DeltaOutcome { UpToDate, AppliedDelta, NeedFull, Later }
 
     private static string DataDir => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
@@ -515,6 +509,11 @@ public sealed class UpdateService
     public async Task<UpdateSummary> UpdateAllAsync(Action<ProgressEvent> progress,
         CancellationToken ct = default)
     {
+        using var turn = await UpdateLock.TakeAsync(DataDir, () =>
+        {
+            Log("another update is running, waiting for it to finish");
+            progress(new ProgressEvent("modules", "idle", 0, 0, 0, 0, 0, "Trwa inna aktualizacja, czekam na jej koniec…"));
+        }, ct);
         progress(new ProgressEvent("modules", "idle", 0, 0, 0, 0, 0, "Sprawdzam aktualizacje…"));
 
         try
@@ -526,6 +525,8 @@ public sealed class UpdateService
 
                 foreach (var f in Directory.EnumerateFiles(DataDir, "urls-*.vdeb"))
                     try { File.Delete(f); } catch { }
+
+                DatabaseFile.DiscardLeftovers(DataDir);
             }
         }
         catch { }
@@ -542,18 +543,20 @@ public sealed class UpdateService
         {
             progress(new ProgressEvent("modules", "err", 0, 0, 0, 0, 0,
                 $"Nie udało się pobrać manifestu: {ex.Message}"));
-            return new UpdateSummary(false, new());
+            Log($"manifest unavailable: {ex.Message}");
+            return new UpdateSummary(false, new(), new() { "manifest" });
         }
 
         StoreManifestVersions(manifest);
 
         var dbinfo = new Dictionary<string, DbInfoEntry>(StringComparer.OrdinalIgnoreCase);
+        bool postpone = false;
         try
         {
             var dbiJson = await _http.GetStringAsync("update/dbinfo", ct);
             if (JsonNode.Parse(dbiJson) is JsonObject dbi)
             {
-                foreach (var (db, _, _) in DeltaDbs)
+                foreach (var (db, _) in DeltaDbs)
                 {
                     if (dbi[db] is JsonObject e)
                         dbinfo[db] = new DbInfoEntry(
@@ -571,27 +574,40 @@ public sealed class UpdateService
                     urlsVer);
             }
         }
-        catch {  }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            postpone = Malward.Engine.Cloud.UpdateService.IsTemporary(ex);
+            Log($"dbinfo unavailable: {ex.Message}");
+        }
 
-        var seqStore   = LoadSeqStore();
+        await Task.Run(() => StreamlinePack.Prepare(DataDir), ct);
+        var failed = new List<string>();
         var needFull   = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var deltaApplied = new List<string>();
-        foreach (var (db, _, _) in DeltaDbs)
+        foreach (var (db, vdeb) in DeltaDbs)
         {
             bool avail = db == "vps" ? manifest.Vps?.Available == true
                                      : manifest.Whitelist?.Available == true;
-            if (!avail || !dbinfo.TryGetValue(db, out var info)) { needFull.Add(db); continue; }
+            if (!avail) continue;
 
             DeltaOutcome outcome;
-            try { outcome = await TryDeltaAsync(db, info, seqStore, progress, ct); }
-            catch (OperationCanceledException) { throw; }
-            catch { outcome = DeltaOutcome.NeedFull; }
+            try
+            {
+                outcome = await TryDeltaAsync(db, Path.Combine(DataDir, vdeb), dbinfo.GetValueOrDefault(db), postpone, progress, ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                Log($"{db}: patch failed, the full database will be downloaded: {ex.Message}");
+                outcome = DeltaOutcome.NeedFull;
+            }
 
             if (outcome == DeltaOutcome.NeedFull) needFull.Add(db);
+            else if (outcome == DeltaOutcome.Later) failed.Add(db);
             else if (outcome == DeltaOutcome.AppliedDelta)
                 deltaApplied.Add(db == "vps" ? "vps (delta)" : "whitelist (delta)");
         }
-        SaveSeqStore(seqStore);
+        if (dbinfo.Count > 0) StreamlinePack.Confirm(DataDir);
 
         var tasks = new List<(string phase, string url, string dest, FileMeta meta)>();
 
@@ -701,31 +717,7 @@ public sealed class UpdateService
                     }
                 }
 
-                if (File.Exists(task.dest))
-                {
-                    try
-                    {
-                        File.Replace(tmp, task.dest, destinationBackupFileName: null,
-                                     ignoreMetadataErrors: true);
-                    }
-                    catch (IOException)
-                    {
-                        try
-                        {
-                            File.Delete(task.dest);
-                            File.Move(tmp, task.dest);
-                        }
-                        catch
-                        {
-                            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
-                            throw;
-                        }
-                    }
-                }
-                else
-                {
-                    File.Move(tmp, task.dest);
-                }
+                await Task.Run(() => DatabaseFile.Replace(tmp, task.dest), ct);
 
                 doneAll += task.meta.Size;
                 changed.Add(Path.GetFileName(task.dest));
@@ -734,9 +726,11 @@ public sealed class UpdateService
                     totalAll > 0 ? (double)doneAll / totalAll : 1.0, 0, 0,
                     $"Pobrano: {HumanLabel(task.url).ToLower()}.", ComponentKey(task.url)));
             }
-            catch (OperationCanceledException) { throw; }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
+                failed.Add(ComponentKey(task.url));
+                Log($"{Path.GetFileName(task.dest)}: update failed: {ex.Message}");
                 progress(new ProgressEvent(task.phase, "err", 0, task.meta.Size, 1.0, 0, 0,
                     $"Błąd: {ex.Message}", ComponentKey(task.url)));
             }
@@ -747,18 +741,17 @@ public sealed class UpdateService
             foreach (var db in fullSynced)
             {
                 if (!dbinfo.TryGetValue(db, out var info)) continue;
-                seqStore[db] = info.BaseSeq;
-                ClearOverlay(Path.Combine(DataDir, OverlayFileFor(db)));
+                StreamlinePack.Rebase(DataDir, db, info.BaseSeq);
             }
-            SaveSeqStore(seqStore);
         }
 
         try { await DownloadExtraListsAsync(progress, ct); } catch (OperationCanceledException) { throw; } catch { }
 
         var allChanged = changed.Concat(deltaApplied).ToList();
-        progress(new ProgressEvent("extras", "ok", totalAll, totalAll, 1.0, 0, 0,
-            allChanged.Count == 0 ? "Wszystko aktualne." : $"Zaktualizowano {allChanged.Count} pozycję(e)."));
-        return new UpdateSummary(allChanged.Count > 0, allChanged);
+        progress(new ProgressEvent("extras", failed.Count > 0 ? "err" : "ok", totalAll, totalAll, 1.0, 0, 0,
+            failed.Count > 0 ? "Nie udało się zaktualizować wszystkich baz. Program ponowi próbę przy następnej aktualizacji."
+            : allChanged.Count == 0 ? "Wszystko aktualne." : $"Zaktualizowano {allChanged.Count} pozycję(e)."));
+        return new UpdateSummary(allChanged.Count > 0, allChanged, failed);
     }
 
 
@@ -892,100 +885,55 @@ public sealed class UpdateService
         File.Move(tmp, dest, overwrite: true);
     }
 
-    private static string OverlayFileFor(string db) =>
-        Array.Find(DeltaDbs, d => d.Db == db).Overlay ?? (db + "-overlay.txt");
-
-    private async Task<DeltaOutcome> TryDeltaAsync(string db, DbInfoEntry info,
-        Dictionary<string, long> seqStore, Action<ProgressEvent> progress, CancellationToken ct)
+    private async Task<DeltaOutcome> TryDeltaAsync(string db, string localPath, DbInfoEntry? info,
+        bool postpone, Action<ProgressEvent> progress, CancellationToken ct)
     {
-        string vdebName  = Array.Find(DeltaDbs, d => d.Db == db).Vdeb;
-        string localPath = Path.Combine(DataDir, vdebName);
-        string overlay   = Path.Combine(DataDir, OverlayFileFor(db));
+        string label = db == "vps" ? "Bazę zagrożeń" : "Białą listę";
 
-        if (!info.DeltaAvailable) return DeltaOutcome.NeedFull;
+        DeltaOutcome Postponed()
+        {
+            progress(new ProgressEvent("modules", "err", 0, 0, 0, 0, 0,
+                $"{label}: nie udało się pobrać zmian — program ponowi próbę przy następnej aktualizacji.", db));
+            return DeltaOutcome.Later;
+        }
+
         if (!File.Exists(localPath)) return DeltaOutcome.NeedFull;
-
-        long localSeq = seqStore.TryGetValue(db, out var s) ? s : -1;
+        long localSeq = StreamlinePack.Open(DataDir).Sequence(db);
+        if (info == null) return postpone && localSeq >= 0 ? Postponed() : DeltaOutcome.NeedFull;
+        if (!info.DeltaAvailable) return DeltaOutcome.NeedFull;
 
         if (localSeq < 0)
         {
-            if (!string.IsNullOrEmpty(info.Sha256)
-                && ComputeSha256(localPath).Equals(info.Sha256, StringComparison.OrdinalIgnoreCase))
-            {
-                seqStore[db] = info.BaseSeq;
-                ClearOverlay(overlay);
-                return DeltaOutcome.UpToDate;
-            }
-            return DeltaOutcome.NeedFull;
+            if (string.IsNullOrEmpty(info.Sha256)
+                || !(await Task.Run(() => ComputeSha256(localPath), ct)).Equals(info.Sha256, StringComparison.OrdinalIgnoreCase))
+                return DeltaOutcome.NeedFull;
+            StreamlinePack.Rebase(DataDir, db, localSeq = info.BaseSeq);
         }
 
         if (localSeq >= info.Seq) return DeltaOutcome.UpToDate;
 
-        var delta = await _http.GetFromJsonAsync<DeltaResponse>(
-            $"update/{db}/delta?since={localSeq}", ct);
-        if (delta == null) return DeltaOutcome.NeedFull;
-        if (!string.Equals(delta.Mode, "delta", StringComparison.OrdinalIgnoreCase))
+        DeltaResponse? delta;
+        try
+        {
+            delta = await _http.GetFromJsonAsync<DeltaResponse>($"update/{db}/delta?since={localSeq}", ct);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested && Malward.Engine.Cloud.UpdateService.IsTemporary(ex))
+        {
+            Log($"{db}: changes since {localSeq} not downloaded: {ex.Message}");
+            return Postponed();
+        }
+        if (delta == null || !string.Equals(delta.Mode, "delta", StringComparison.OrdinalIgnoreCase))
             return DeltaOutcome.NeedFull;
 
         int nAdd = delta.Added?.Count ?? 0;
         int nRem = delta.Removed?.Count ?? 0;
-        ApplyDeltaToOverlay(overlay, delta.Added, delta.Removed);
-        seqStore[db] = delta.ToSeq;
+        var pack = await Task.Run(() => StreamlinePack.Apply(DataDir, db, localSeq, delta.Added, delta.Removed, delta.ToSeq), ct);
+        Log($"{db}: patched +{nAdd} / -{nRem}, sequence {localSeq} -> {delta.ToSeq}, "
+            + $"{StreamlinePack.FileName} holds +{pack.AddedCount(db)} / -{pack.RemovedCount(db)}");
 
-        string label = db == "vps" ? "Bazę zagrożeń" : "Białą listę";
         progress(new ProgressEvent("modules", "ok", 0, 0, 0, 0, 0,
             $"{label} zaktualizowano przyrostowo (+{nAdd} / -{nRem}).", db));
         return DeltaOutcome.AppliedDelta;
-    }
-
-    private static string SeqStorePath => Path.Combine(DataDir, "db-seq.json");
-
-    private static Dictionary<string, long> LoadSeqStore()
-    {
-        var d = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
-        try
-        {
-            if (File.Exists(SeqStorePath) && JsonNode.Parse(File.ReadAllText(SeqStorePath)) is JsonObject o)
-                foreach (var kv in o)
-                    if (kv.Value is JsonValue v && v.TryGetValue<long>(out var seq))
-                        d[kv.Key] = seq;
-        }
-        catch { }
-        return d;
-    }
-
-    private static void SaveSeqStore(Dictionary<string, long> store)
-    {
-        try
-        {
-            var o = new JsonObject();
-            foreach (var kv in store) o[kv.Key] = kv.Value;
-            Directory.CreateDirectory(DataDir);
-            File.WriteAllText(SeqStorePath, o.ToJsonString());
-        }
-        catch { }
-    }
-
-    private static void ApplyDeltaToOverlay(string overlayPath,
-        IEnumerable<string>? added, IEnumerable<string>? removed)
-    {
-        Directory.CreateDirectory(Path.GetDirectoryName(overlayPath)!);
-        using var w = new StreamWriter(overlayPath, append: true, new System.Text.UTF8Encoding(false));
-        if (added != null)
-            foreach (var h in added) { var x = NormHash(h); if (x != null) w.WriteLine("+" + x); }
-        if (removed != null)
-            foreach (var h in removed) { var x = NormHash(h); if (x != null) w.WriteLine("-" + x); }
-
-        static string? NormHash(string? h)
-        {
-            h = h?.Trim().ToLowerInvariant() ?? "";
-            return (h.Length == 32 || h.Length == 64) ? h : null;
-        }
-    }
-
-    private static void ClearOverlay(string overlayPath)
-    {
-        try { if (File.Exists(overlayPath)) File.Delete(overlayPath); } catch { }
     }
 
     private static string HumanLabel(string url) => url switch
@@ -998,7 +946,7 @@ public sealed class UpdateService
 
     private static string ComputeSha256(string path)
     {
-        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete,
             1 << 20, FileOptions.SequentialScan);
         using var sha = SHA256.Create();
         return Convert.ToHexString(sha.ComputeHash(fs)).ToLowerInvariant();

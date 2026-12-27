@@ -36,6 +36,7 @@ public sealed class AdBlockListStore
                 ["user_rules"] = new JsonArray(),
                 ["last_update"] = 0,
                 ["format"] = 0,
+                ["catalog_rev"] = AdListCatalog.Revision,
             };
         }
     }

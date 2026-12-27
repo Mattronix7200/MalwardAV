@@ -70,7 +70,7 @@ public sealed class EngineBridge : IDisposable
         else if (!string.IsNullOrEmpty(profile)) { args.Add("--profile"); args.Add(profile!); }
         args.Add("-vs");
 
-        if (ServiceScanAvailable())
+        if (ServiceScanAvailable() && ServiceAccepts(target, profile, planFile))
         {
             var viaService = await TryRunScanViaServiceAsync(target, profile, planFile, _cancelCts.Token);
             if (viaService.HasValue) return viaService.Value;
@@ -150,9 +150,28 @@ public sealed class EngineBridge : IDisposable
                                            out string id)
     {
         id = Guid.NewGuid().ToString("N")[..12];
-        if (!ServiceScanAvailable()) return false;
+        if (!ServiceScanAvailable() || !ServiceAccepts(target, profile, planFile)) return false;
         try { return WriteScanRequest(id, target, profile, planFile); }
         catch { return false; }
+    }
+
+    internal static bool ServiceAccepts(string? target, string? profile, string? planFile)
+    {
+        if (!string.IsNullOrEmpty(planFile))
+        {
+            var accepted = Malward.ResidentShield.ScanRequestPolicy.AcceptedPlanPath(planFile, ScanDataDir);
+            if (accepted == null) return false;
+            try
+            {
+                bool clean = true;
+                var plan = Malward.ResidentShield.ScanRequestPolicy.SanitizePlan(
+                    File.ReadAllText(accepted), _ => clean = false);
+                return clean && plan != null;
+            }
+            catch { return false; }
+        }
+        if (Malward.ResidentShield.ScanRequestPolicy.AcceptedProfile(profile) != null) return true;
+        return Malward.ResidentShield.ScanRequestPolicy.TryNormalizeTarget(target, out _, out _);
     }
 
     internal static bool WriteScanRequest(string id, string? target, string? profile, string? planFile)

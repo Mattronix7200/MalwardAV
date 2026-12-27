@@ -41,7 +41,7 @@ public sealed class ResidentQuarantineStore
                 if (!File.Exists(storedPath)) continue;
 
                 string original  = Get(root, "Original");
-                string detection = Get(root, "Detection");
+                string detection = Malward.Engine.Core.DetectionNames.ForDisplay(Get(root, "Detection"));
                 string time      = NormalizeTime(Get(root, "Time"));
 
                 list.Add(new QuarantineItem(IdPrefix + stored, time,
