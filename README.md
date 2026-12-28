@@ -137,18 +137,9 @@ To view the latest published database versions, download the current VPS databas
 
 https://github.com/Mattronix7200/MalwardVPS
 
-
 ## License
 
-Free viewing, downloading, and modification of this source code is permitted exclusively for private, educational, and non-commercial purposes.
-
-**Terms and Restrictions:**
-
-1. Selling, licensing, or using this code (or its modified versions) for commercial purposes without the author's prior written consent is strictly prohibited.
-2. Publishing modified versions under a different brand/product as a proprietary commercial solution without the author's consent is strictly prohibited.
-3. Any modified versions shared publicly must include a notice acknowledging the original author and must be distributed under this license.
-
-The software is provided "AS IS", without any warranty of any kind.
+This project is licensed under the **MIT License** — see the [LICENSE](LICENSE) file for details.
 
 ## Download
 
