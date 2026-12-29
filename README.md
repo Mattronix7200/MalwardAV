@@ -141,9 +141,17 @@ https://github.com/Mattronix7200/MalwardVPS
 
 This project is licensed under the **MIT License** — see the [LICENSE](LICENSE) file for details.
 
-## Download
+## 🚀 Download
 
 Version: 1.0.3. Released: 27.12.2026.
 
-[https://github.com/Mattronix7200/MalwardAV/releases/tag/1.0.3](https://github.com/Mattronix7200/MalwardAV/releases/tag/1.0.3)
+<p>
+  <a href="https://apps.microsoft.com/detail/XP8BTHRLWFX3NB">
+    <img src="https://get.microsoft.com/images/en-us%20dark.svg" alt="Get it from Microsoft" height="52">
+  </a>
+  &nbsp;
+  <a href="https://github.com/Mattronix7200/MalwardAV/releases/tag/1.0.3">
+    <img src="https://img.shields.io/badge/Download-GitHub%20Releases-181717?style=for-the-badge&logo=github" alt="Download from GitHub Releases" height="52">
+  </a>
+</p>
 
